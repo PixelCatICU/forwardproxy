@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -67,6 +68,14 @@ func (c *guardedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 type uotServerConn struct {
 	net.Conn
 	pc net.PacketConn
+}
+
+func (s *uotServerConn) Read(p []byte) (int, error) {
+	n, err := s.Conn.Read(p)
+	if errors.Is(err, io.ErrClosedPipe) {
+		return n, io.EOF
+	}
+	return n, err
 }
 
 func (s *uotServerConn) CloseWrite() error {

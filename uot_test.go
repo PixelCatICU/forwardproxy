@@ -3,6 +3,7 @@ package forwardproxy
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -133,5 +134,18 @@ func TestUoTV1AndV2RoundTripAndACL(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("v%d dualStream did not exit after client close (CloseWrite leak)", ver)
 		}
+	}
+}
+
+func TestUoTReadMapsClosedPipeToEOF(t *testing.T) {
+	h := Handler{}
+	uotSrv, err := h.dialUoT(context.Background(), uot.Version, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dialUoT: %v", err)
+	}
+	_ = uotSrv.Close()
+	buf := make([]byte, 64)
+	if _, err := uotSrv.Read(buf); err != io.EOF {
+		t.Fatalf("expected io.EOF after Close, got %v", err)
 	}
 }

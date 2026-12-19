@@ -49,7 +49,7 @@ func TestUoTV1AndV2RoundTripAndACL(t *testing.T) {
 	echoAddr := startLocalUDPEcho(t)
 	dest := M.SocksaddrFromNet(echoAddr)
 
-	// 1. Default deny rule for 127.0.0.0/8 must block loopback UDP SSRF.
+	// 1. Default deny rules (including extra SSRF/metadata/broadcast ranges) must block disallowed UDP targets.
 	denyRule, err := newACLRule("127.0.0.0/8", false)
 	if err != nil {
 		t.Fatal(err)
@@ -57,6 +57,23 @@ func TestUoTV1AndV2RoundTripAndACL(t *testing.T) {
 	hDeny := Handler{
 		aclRules: []aclRule{denyRule, &aclAllRule{allow: true}},
 	}
+	for _, blockedIP := range []string{
+		"127.0.0.1",
+		"169.254.169.254",
+		"100.100.100.200",
+		"255.255.255.255",
+		"fd00::1",
+		"0.0.0.0",
+		"224.0.0.251",
+	} {
+		if err := hDeny.checkUDPTarget(&net.UDPAddr{IP: net.ParseIP(blockedIP), Port: 53}); err == nil {
+			t.Fatalf("expected %s to be blocked by checkUDPTarget", blockedIP)
+		}
+	}
+	if err := hDeny.checkUDPTarget(&net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: 53}); err != nil {
+		t.Fatalf("expected public IP 1.1.1.1 to be allowed, got %v", err)
+	}
+
 	serverSideDeny, clientSideDeny := net.Pipe()
 	defer clientSideDeny.Close()
 	uotSrvDeny, err := hDeny.dialUoT(context.Background(), uot.Version, 5*time.Second)
@@ -80,7 +97,9 @@ func TestUoTV1AndV2RoundTripAndACL(t *testing.T) {
 		t.Fatalf("expected loopback UDP packet to be blocked by ACL, but got %q", string(readBuf[:n]))
 	}
 
-	// 2. When ACL allows loopback (test environment), both UoT v1 and UoT v2 must round-trip cleanly.
+	// 2. When ACL allows loopback (test environment):
+	//    - multiplexed UoT must survive a dropped disallowed packet (e.g. 169.254.169.254)
+	//    - returned source address must be native IPv4 (4-byte IP, not ::ffff:127.0.0.1)
 	allowRule, err := newACLRule("127.0.0.1/32", true)
 	if err != nil {
 		t.Fatal(err)
@@ -89,11 +108,19 @@ func TestUoTV1AndV2RoundTripAndACL(t *testing.T) {
 		aclRules: []aclRule{allowRule, denyRule, &aclAllRule{allow: true}},
 	}
 
-	for _, ver := range []uint8{uot.LegacyVersion, uot.Version} {
+	for _, tc := range []struct {
+		name      string
+		ver       uint8
+		isConnect bool
+	}{
+		{name: "v1-multiplexed", ver: uot.LegacyVersion, isConnect: false},
+		{name: "v2-multiplexed", ver: uot.Version, isConnect: false},
+		{name: "v2-connect", ver: uot.Version, isConnect: true},
+	} {
 		serverSide, clientSide := net.Pipe()
-		uotSrv, err := hAllow.dialUoT(context.Background(), int(ver), 5*time.Second)
+		uotSrv, err := hAllow.dialUoT(context.Background(), int(tc.ver), 5*time.Second)
 		if err != nil {
-			t.Fatalf("v%d dialUoT: %v", ver, err)
+			t.Fatalf("%s dialUoT: %v", tc.name, err)
 		}
 		done := make(chan struct{})
 		go func() {
@@ -101,38 +128,49 @@ func TestUoTV1AndV2RoundTripAndACL(t *testing.T) {
 			_ = dualStream(uotSrv, serverSide, serverSide, false)
 		}()
 
-		isConnect := ver == uot.Version
-		uClient, err := (&uot.Client{Version: ver}).DialConn(clientSide, isConnect, dest)
+		uClient, err := (&uot.Client{Version: tc.ver}).DialConn(clientSide, tc.isConnect, dest)
 		if err != nil {
-			t.Fatalf("v%d DialConn: %v", ver, err)
+			t.Fatalf("%s DialConn: %v", tc.name, err)
 		}
 
 		payload := []byte("hello-naive-uot")
-		if ver == uot.Version {
+		if tc.isConnect {
 			if _, err := uClient.Write(payload); err != nil {
-				t.Fatalf("v2 write: %v", err)
+				t.Fatalf("%s write: %v", tc.name, err)
+			}
+			_ = uClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, err := uClient.Read(readBuf)
+			if err != nil {
+				t.Fatalf("%s read: %v", tc.name, err)
+			}
+			if !bytes.Equal(readBuf[:n], payload) {
+				t.Fatalf("%s payload mismatch: got %q want %q", tc.name, readBuf[:n], payload)
 			}
 		} else {
+			// Send a disallowed metadata packet first; multiplexed tunnel must stay alive.
+			_, _ = uClient.WriteTo([]byte("drop-me"), &net.UDPAddr{IP: net.ParseIP("169.254.169.254"), Port: 53})
 			if _, err := uClient.WriteTo(payload, echoAddr); err != nil {
-				t.Fatalf("v1 writeTo: %v", err)
+				t.Fatalf("%s writeTo: %v", tc.name, err)
+			}
+			_ = uClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, fromAddr, err := uClient.ReadFrom(readBuf)
+			if err != nil {
+				t.Fatalf("%s readFrom: %v", tc.name, err)
+			}
+			if !bytes.Equal(readBuf[:n], payload) {
+				t.Fatalf("%s payload mismatch: got %q want %q", tc.name, readBuf[:n], payload)
+			}
+			udpFrom, ok := fromAddr.(*net.UDPAddr)
+			if !ok || len(udpFrom.IP) != net.IPv4len {
+				t.Fatalf("%s expected native 4-byte IPv4 source address, got %#v (len=%d)", tc.name, fromAddr, len(udpFrom.IP))
 			}
 		}
 
-		_ = uClient.SetReadDeadline(time.Now().Add(2 * time.Second))
-		n, err := uClient.Read(readBuf)
-		if err != nil {
-			t.Fatalf("v%d read: %v", ver, err)
-		}
-		if !bytes.Equal(readBuf[:n], payload) {
-			t.Fatalf("v%d payload mismatch: got %q want %q", ver, readBuf[:n], payload)
-		}
-
-		// Verify closing client stream triggers CloseWrite() and terminates dualStream without leaking.
 		_ = clientSide.Close()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
-			t.Fatalf("v%d dualStream did not exit after client close (CloseWrite leak)", ver)
+			t.Fatalf("%s dualStream did not exit after client close (CloseWrite leak)", tc.name)
 		}
 	}
 }

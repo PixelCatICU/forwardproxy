@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "可选：额外归档的固定版本 Tag（例如 v0.11.7-uot.2，留空则按 CADDY_VERSION 自动检查归档）"
+        description: "可选：指定归档版本 Tag（例如 v0.11.7-uot.3，留空则自动递增归档）"
         required: false
         default: ""
   schedule:
@@ -15,6 +15,10 @@ on:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-uot-${{ github.ref }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -44,10 +48,27 @@ jobs:
             echo "Already up-to-date with upstream/naive."
           fi
 
+      - name: Check if scheduled build can be skipped
+        id: skip_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          LATEST_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha' 2>/dev/null || true)"
+          if [[ "${{ github.event_name }}" == "schedule" ]] && [[ -n "$LATEST_SHA" ]] && [[ "$SHA" == "$LATEST_SHA" ]]; then
+            echo "Scheduled run has no new upstream or local commits (${SHA}); skipping rebuild."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Read CADDY_VERSION
+        if: steps.skip_check.outputs.skip != 'true'
         run: printf 'CADDY_VERSION=%s\n' "$(<CADDY_VERSION)" >> "$GITHUB_ENV"
 
       - name: Checkout & Patch Caddy (sing-quic BBRv1 + read-idle-timeout)
+        if: steps.skip_check.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
           repository: caddyserver/caddy
@@ -55,16 +76,20 @@ jobs:
           path: .caddy-bbr
 
       - name: Apply klzgrad Caddy patches
+        if: steps.skip_check.outputs.skip != 'true'
         run: |
           git -C .caddy-bbr apply \
             "$GITHUB_WORKSPACE/caddy-sing-quic-bbrv1.patch" \
             "$GITHUB_WORKSPACE/caddy-read-idle-timeout.patch"
 
       - uses: actions/setup-go@v5
+        if: steps.skip_check.outputs.skip != 'true'
         with:
-          go-version: "^1.26.x"
+          go-version-file: .caddy-bbr/go.mod
+          check-latest: true
 
       - name: Run UoT v1/v2 & ACL Unit Tests
+        if: steps.skip_check.outputs.skip != 'true'
         run: |
           WORK_DIR="$(mktemp -d)"
           (cd "$WORK_DIR" && go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.caddy-bbr")
@@ -72,6 +97,7 @@ jobs:
           rm -rf "$WORK_DIR"
 
       - name: Install xcaddy & Build Linux Binaries (amd64 / arm64)
+        if: steps.skip_check.outputs.skip != 'true'
         run: |
           go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
           mkdir -p dist
@@ -86,6 +112,7 @@ jobs:
           done
 
       - name: Publish Rolling Latest & Versioned Archive Release
+        if: steps.skip_check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -95,10 +122,22 @@ jobs:
           SHORT_SHA="$(git rev-parse --short HEAD)"
           NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 (commit ${SHORT_SHA})"
 
-          # 1. 计算合法 Go Module 固定归档版本 Tag（如 Caddy v2.11.7 -> v0.11.7-uot.1）
+          # 1. 计算合法 Go Module 归档版本 Tag（如 v0.11.7-uot.1, v0.11.7-uot.2, ...）
           MINOR_PATCH="${CADDY_VERSION#v2.}"
-          AUTO_VER_TAG="v0.${MINOR_PATCH}-uot.1"
-          ARCHIVE_TAG="${INPUT_TAG:-$AUTO_VER_TAG}"
+          PREFIX="v0.${MINOR_PATCH}-uot."
+          if [[ -n "$INPUT_TAG" ]]; then
+            ARCHIVE_TAG="$INPUT_TAG"
+          else
+            LATEST_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha' 2>/dev/null || true)"
+            MAX_N="$(gh release list --limit 100 --json tagName --jq "[.[].tagName | select(startswith(\"${PREFIX}\")) | ltrimstr(\"${PREFIX}\") | tonumber? // empty] | max // 0")"
+            if [[ "$MAX_N" -eq 0 ]]; then
+              ARCHIVE_TAG="${PREFIX}1"
+            elif [[ "$SHA" != "$LATEST_SHA" ]]; then
+              ARCHIVE_TAG="${PREFIX}$((MAX_N + 1))"
+            else
+              ARCHIVE_TAG="${PREFIX}${MAX_N}"
+            fi
+          fi
 
           if [[ -n "$INPUT_TAG" ]] && gh release view "$ARCHIVE_TAG" >/dev/null 2>&1; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${ARCHIVE_TAG}" -f sha="${SHA}" -F force=true >/dev/null || true
@@ -112,13 +151,15 @@ jobs:
               --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (${ARCHIVE_TAG})" \
               --notes "$NOTES"
           else
-            echo "Versioned archive ${ARCHIVE_TAG} already exists; keeping immutable snapshot for rollback."
+            echo "Versioned archive ${ARCHIVE_TAG} already exists for current commit; keeping snapshot."
           fi
 
-          # 2. 更新滚动 latest Release
+          # 2. 按架构成对更新滚动 latest Release，缩小二进制与 sha256 覆盖窗口
           if gh release view latest >/dev/null 2>&1; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="${SHA}" -F force=true >/dev/null || true
-            gh release upload latest dist/* --clobber
+            for arch in amd64 arm64; do
+              gh release upload latest "dist/caddy-linux-${arch}" "dist/caddy-linux-${arch}.sha256" --clobber
+            done
             gh release edit latest --latest --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" --notes "$NOTES"
           else
             gh release create latest dist/* \

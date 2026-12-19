@@ -1,63 +1,63 @@
 # Caddy `forwardproxy` — NaïveProxy + UoT (`naive-uot`)
 
-基于上游 [`klzgrad/forwardproxy@naive`](https://github.com/klzgrad/forwardproxy/tree/naive) 维护的自建增强分支，在完整保留最新 NaïveProxy Padding 协议、`sing-quic` BBRv1 拥塞控制与认证隧道 24 小时空闲保活补丁的基础上，原生集成 **SagerNet UDP-over-TCP (UoT v1 / v2)** 转发、UDP ACL 防护、每周自动追新编译与 VPS 一键部署脚本。
+基于上游 [`klzgrad/forwardproxy@naive`](https://github.com/klzgrad/forwardproxy/tree/naive) 维护的自建增强分支，在完整保留最新 NaïveProxy Padding 协议、`sing-quic` BBRv1 拥塞控制与认证隧道 24 小时空闲保活补丁的基础上，原生集成 **SagerNet UDP-over-TCP (UoT v1 / v2)** 转发、UDP ACL / SSRF 防护、每周自动追新编译与带实时状态仪表盘的 VPS 一键管理脚本。
 
 ## 核心特性
 
 | 模块 | 说明 |
 | :--- | :--- |
-| **NaïveProxy 伪装与防探测** | 同步上游 `klzgrad/forwardproxy@naive`，支持 HTTP/2 与 HTTP/3 CONNECT 隧道、首 8 帧长度填充（Padding）与 `probe_resistance` 反主动探测 |
-| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配 ImmortalWrt `sing-box` / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1，适配 iOS Shadowrocket UDP 转发） |
-| **UDP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 `acl` 与 `ports` 规则校验每一个 UoT UDP 目标地址，默认拦截打向 `127.0.0.0/8`、RFC1918 私网、链路本地与组播地址的探测包 |
-| **句柄零泄漏回收** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新并实现 `CloseWrite()`，HTTP CONNECT 流关闭时立即释放底层 UDP 套接字与读写协程 |
+| **NaïveProxy 伪装与防探测** | 同步上游 `klzgrad/forwardproxy@naive`，支持 HTTP/2 与 HTTP/3 CONNECT 隧道、首 8 帧长度填充（Padding）、未认证连接 15 秒慢速探测超时与 `probe_resistance` 反主动探测 |
+| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配 ImmortalWrt `sing-box` / Shadowrocket / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1 兜底），并在双栈套接字下自动还原原生 4 字节 IPv4 回包源地址 |
+| **UDP IP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 IP/CIDR `acl` 与 `ports` 规则逐包校验 UoT 目标，默认静默丢弃打向 `127.0.0.0/8`、RFC1918、`169.254.0.0/16`（云元数据）、`100.64.0.0/10`、`fc00::/7`、组播及受限广播的探测包，既防 SSRF 又不断开多路复用隧道（注：域名级 `acl` 仅作用于 TCP，UDP 请使用 IP/CIDR 规则） |
+| **句柄零泄漏与干净日志** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新、实现 `CloseWrite()` 并将关闭管道信号映射为 `io.EOF`，连接结束时立即释放底层 UDP 套接字且不污染 `error.log` |
 | **上游双补丁开箱即用** | 构建流程自动为指定 `CADDY_VERSION` 打入 `caddy-sing-quic-bbrv1.patch`（QUIC BBRv1）与 `caddy-read-idle-timeout.patch`（长连接读空闲覆盖） |
-| **滚动 `latest` + 版本归档双轨发版** | GitHub Actions 每周一自动同步上游并更新 `latest` 预编译包，同时在每次 `CADDY_VERSION` 升级时自动留存 `v0.<minor>.<patch>-uot.1` 历史归档版本供一键回退 |
+| **滚动 `latest` + 递增归档双轨发版** | GitHub Actions 串行构建并成对上传双架构二进制与 `.sha256`，每次代码更新或每周上游追新时自动递增留存 `v0.<minor>.<patch>-uot.<N>` 历史归档版本供一键回退 |
 
-## VPS 一键部署与维护
+## VPS 一键部署与管理面板
 
-适用系统：Debian 12+ / Ubuntu 22.04+（`amd64` / `arm64`，需 `root` 权限，域名需直接解析至 VPS IP 并关闭 Cloudflare 小黄云代理）。
+适用系统：Debian 12+ / Ubuntu 22.04+ / RHEL 9+ / Fedora（`amd64` / `arm64`，需 `root` 权限，域名需直接解析至 VPS IP 并关闭 Cloudflare 小黄云代理）。
 
-### 1. 交互式极速安装（推荐）
-默认从本仓库 [Releases (`latest`)](https://github.com/PixelCatICU/forwardproxy/releases/tag/latest) 拉取预编译二进制并校验 SHA256（若 Release 尚未生成则自动回退至本机源码编译）：
+### 1. 交互式状态仪表盘与菜单（推荐）
+在终端直接运行会自动进入实时状态仪表盘（显示系统、BBR、Caddy 运行状态、HTTP/3 端口模式与 TLS 证书剩余天数），支持安装、预检回滚升级、配置与终端二维码导出、BBR 优化及 IP/流媒体/回程诊断：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash
 ```
 
-### 2. 非交互式参数安装
+### 2. 非交互式极速安装
+默认从本仓库 [Releases (`latest`)](https://github.com/PixelCatICU/forwardproxy/releases/tag/latest) 拉取预编译二进制并校验 SHA256（若 Release 获取失败则在隔离临时目录编译，不修改宿主机 `/usr/local/go`）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- \
   --domain proxy.example.com \
   --email admin@example.com \
-  --mask https://www.lovense.com
+  --mask https://fedoraproject.org
 ```
 
-可选参数：
-- `--user <username>` / `--pass <password>`：自定义认证凭据（省略则自动生成高强度随机凭据并保存至 `/etc/caddy/naive-credentials.txt`）
-- `--version <tag>`：指定安装的 Release 版本标签（默认 `latest`，例如 `--version v0.11.7-uot.1`）
-- `--build`：跳过预编译二进制，强制在 VPS 本机拉取 Go、Caddy 源码补丁与本分支通过 `xcaddy` 编译安装
-- `--update`：仅升级或回退 `/usr/local/bin/caddy` 二进制并平滑重启服务，**保留**现有 `/etc/caddy/Caddyfile` 与账号密码
-- `--uninstall`：停止并卸载 `caddy.service` 与二进制（保留 `/etc/caddy` 配置目录防误删）
+常用参数：
+- `--user <username>` / `--pass <password>`：自定义认证凭据（自动完成 Caddyfile、URL 百分号编码与 JSON 安全转义；省略则随机生成并保存至 `/etc/caddy/naive-credentials.txt`）
+- `--port <port>`：自定义 HTTPS 监听端口（默认 `443`，非 `443` 时不会占用 `443`）
+- `--no-h3`：禁用 HTTP/3（仅启用 `h1 h2`），释放 UDP `443` 供同机 Hysteria2 / TUIC 共存
+- `--version <tag>`：指定安装的 Release 版本标签（默认 `latest`，例如 `--version v0.11.7-uot.3`）
+- `--build`：强制在隔离临时目录拉取 Go、Caddy 补丁与本分支通过 `xcaddy` 本地编译
+- `--export-config`：导出客户端 `naive+https://` 链接、`sing-box` JSON 与可选终端二维码（安装 `qrencode` 后自动渲染）
+- `--update`：预检现有 `Caddyfile` 并升级/回退 `/usr/local/bin/caddy`，重启失败自动回滚旧二进制
+- `--bbr` / `--logs` / `--uninstall`：开启 BBR 与 UDP 缓冲区优化、查看状态与错误日志、卸载服务
 
 ### 3. 日常升级与版本回退
 
 ```bash
-# 升级到最新滚动构建的 Caddy Naive-UoT 二进制
+# 升级到最新滚动构建的 Caddy Naive-UoT 二进制（带配置预检与失败自动回滚）
 curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update
 
-# 回退到指定的历史稳定归档版本（例如 v0.11.7-uot.1）
-curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update --version v0.11.7-uot.1
-
-# 查看运行状态与保存的客户端接入配置
-systemctl status caddy
-cat /etc/caddy/naive-credentials.txt
+# 回退或固定到指定的历史归档版本（例如 v0.11.7-uot.2）
+curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update --version v0.11.7-uot.2
 ```
 
 ## 客户端接入配置
 
 ### 1. ImmortalWrt / `sing-box` (1.12+，推荐 UoT v2)
-需使用带 `with_naive_outbound` 构建标签的 `sing-box` 核心。跨境晚高峰若运营商对 UDP 443 限速或丢包，建议保持 `"quic": false` 走 TCP HTTP/2 承载 UoT（也可将服务器 UDP 443 留给同域名的 Hysteria2 / TUIC 共存）：
+需使用带 `with_naive_outbound` 构建标签的 `sing-box` 核心。跨境晚高峰若运营商对 UDP 443 限速或丢包，建议保持 `"quic": false` 走 TCP HTTP/2 承载 UoT：
 
 ```json
 {
@@ -79,14 +79,14 @@ cat /etc/caddy/naive-credentials.txt
 }
 ```
 
-### 2. iOS Shadowrocket（UoT v1）
-导入脚本输出的 `naive+https://` 链接，或手动新建 `HTTP2` 类型节点：
+### 2. iOS Shadowrocket（推荐 UoT v2，兼容 v1）
+导入脚本导出的 `naive+https://` 链接或扫描终端二维码：
 
 ```text
 naive+https://YOUR_USER:YOUR_PASSWORD@proxy.example.com:443?padding=1#Naive-UoT
 ```
 
-导入后进入节点编辑页，开启 **「UDP 转发 (UDP Relay)」**（Shadowrocket 会通过 `sp.udp-over-tcp.arpa` 发起 UoT v1 隧道，服务端自动识别接管）。
+进入节点编辑页 -> **UDP Over TCP**，选择 **`2`（`sp.v2.udp-over-tcp.arpa`）** 即可（选 `1` `sp.udp-over-tcp.arpa` 亦完全兼容）。
 
 ### 3. NekoBox / Exclave
 直接导入上述 `naive+https://...?padding=1` 链接即可使用。
@@ -110,7 +110,7 @@ CGO_ENABLED=0 xcaddy build "$CADDY_VER" \
   --with "github.com/caddyserver/forwardproxy=$PWD"
 ```
 
-运行 UoT v1/v2 与 ACL 单元测试：
+运行 UoT v1/v2、4-in-6 地址还原与 SSRF ACL 单元测试：
 
 ```bash
 WORK_DIR="$(mktemp -d)"
@@ -124,35 +124,43 @@ rm -rf "$WORK_DIR"
 ```caddyfile
 {
 	order forward_proxy before reverse_proxy
+	servers {
+		timeouts {
+			read_body 15s
+		}
+	}
 	log {
-		output file /var/log/caddy/error.log
+		output file /var/log/caddy/error.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
 		level ERROR
 	}
 }
 
 :443, proxy.example.com {
-	tls admin@example.com
+	tls "admin@example.com"
 	forward_proxy {
-		basic_auth YOUR_USER YOUR_PASSWORD
+		basic_auth "YOUR_USER" "YOUR_PASSWORD"
 		hide_ip
 		hide_via
 		probe_resistance
-		# 可选：自定义 ACL 与允许端口（对 TCP 与 UoT UDP 同时生效）
+		# 可选：自定义 IP/CIDR ACL 与允许端口（对 TCP 与 UoT UDP 同时生效）
 		# ports 53 80 443
 	}
-	reverse_proxy https://www.lovense.com {
-		header_up Host {upstream_hostport}
+	reverse_proxy "https://fedoraproject.org" {
+		header_up Host {http.reverse_proxy.upstream.host}
 	}
 }
 ```
 
 ## 目录与改动说明
 
-- `uot.go`：UoT v1/v2 魔法域名分流、`guardedPacketConn`（ACL/端口检查 + 2 分钟读空闲超时）与 `CloseWrite()` 回收封装
-- `uot_test.go`：UoT 域名识别、v1/v2 UDP 回环收发、默认 ACL 阻断本机回环 SSRF、客户端断流防泄漏单元测试
+- `uot.go`：UoT v1/v2 魔法域名分流、`guardedPacketConn`（4-in-6 地址还原、扩展 SSRF 网段丢包拦截 + 2 分钟读空闲超时）、`CloseWrite()` 与 `io.ErrClosedPipe -> io.EOF` 封装
+- `uot_test.go`：UoT 域名识别、v1/v2（连接模式与复用模式）UDP 收发、原生 4 字节 IPv4 源地址断言、扩展 SSRF 拦截且复用流不断连、`io.EOF` 映射单元测试
 - `forwardproxy.go`：仅在 `ServeHTTP` 的 `CONNECT` 分支接入 6 行 `isUoTHost` 判断，最大限度降低与上游 `klzgrad/forwardproxy@naive` 的合并冲突
-- `scripts/install-naive-uot.sh`：VPS 一键部署、源码编译兜底、无损升级/回退（`--version`）与卸载脚本
-- `.github/workflows/release-uot.yml`：每周自动同步上游并发布滚动 `latest` 与 `v0.x.y-uot.1` 历史归档双架构二进制
+- `scripts/install-naive-uot.sh`：带状态仪表盘与交互菜单的一键部署、隔离源码编译兜底、最小权限 systemd 加固、预检自动回滚升级（`--update`）与诊断脚本
+- `.github/workflows/release-uot.yml`：带 `concurrency` 锁的每周上游追新构建，发布滚动 `latest` 与自动递增的 `v0.x.y-uot.N` 历史归档双架构二进制
 
 ## Upstream & License
 

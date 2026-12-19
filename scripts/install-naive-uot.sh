@@ -6,7 +6,7 @@ set -euo pipefail
 # 仓库: https://github.com/PixelCatICU/forwardproxy (分支: naive-uot)
 #
 # 用法:
-#   1. 交互式极速安装 (默认拉取 GitHub Releases 预编译二进制并校验 SHA256):
+#   1. 交互式极速安装 (默认拉取 GitHub Releases latest 预编译二进制并校验 SHA256):
 #      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash
 #
 #   2. 强制在本机拉取源码 + Caddy 补丁通过 xcaddy 编译安装:
@@ -15,12 +15,14 @@ set -euo pipefail
 #   3. 非交互式安装:
 #      sudo bash install-naive-uot.sh --domain proxy.example.com --email admin@example.com --mask https://www.lovense.com
 #
-#   4. 仅升级 Caddy 二进制 (保留现有 Caddyfile 与账号密码):
+#   4. 仅升级或回退 Caddy 二进制 (保留现有 Caddyfile 与账号密码):
 #      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update
+#      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update --version v0.11.7-uot.1
 # ==============================================================================
 
 GH_REPO="${GH_REPO:-PixelCatICU/forwardproxy}"
 GH_BRANCH="${GH_BRANCH:-naive-uot}"
+RELEASE_TAG="${RELEASE_TAG:-latest}"
 
 MODE="binary"
 ACTION="install"
@@ -43,6 +45,10 @@ while [[ $# -gt 0 ]]; do
     --uninstall)
       ACTION="uninstall"
       shift
+      ;;
+    --version)
+      RELEASE_TAG="${2:-latest}"
+      shift 2
       ;;
     --domain)
       DOMAIN="${2:-}"
@@ -104,7 +110,11 @@ install_base_deps() {
 }
 
 install_from_source() {
-  echo ">>> 正在从源码 (${GH_REPO}@${GH_BRANCH}) 应用 Caddy BBRv1/IdleTimeout 补丁并编译..."
+  local src_ref="$GH_BRANCH"
+  if [[ "$RELEASE_TAG" != "latest" ]]; then
+    src_ref="$RELEASE_TAG"
+  fi
+  echo ">>> 正在从源码 (${GH_REPO}@${src_ref}) 应用 Caddy BBRv1/IdleTimeout 补丁并编译..."
   GO_VER="$(curl -fsSL https://go.dev/VERSION?m=text | head -n1)"
   rm -rf /usr/local/go
   curl -fsSL "https://go.dev/dl/${GO_VER}.linux-${ARCH}.tar.gz" | tar -C /usr/local -xz
@@ -115,7 +125,7 @@ install_from_source() {
   mkdir -p "$BUILD_ROOT/tmp"
   export TMPDIR="$BUILD_ROOT/tmp"
 
-  git clone --depth 1 -b "$GH_BRANCH" "https://github.com/${GH_REPO}.git" "$BUILD_ROOT/forwardproxy"
+  git clone --depth 1 -b "$src_ref" "https://github.com/${GH_REPO}.git" "$BUILD_ROOT/forwardproxy"
   CADDY_VER="$(tr -d '[:space:]' < "$BUILD_ROOT/forwardproxy/CADDY_VERSION")"
   git clone --depth 1 -b "$CADDY_VER" https://github.com/caddyserver/caddy.git "$BUILD_ROOT/.caddy-bbr"
   git -C "$BUILD_ROOT/.caddy-bbr" apply \
@@ -134,16 +144,16 @@ install_from_source() {
 
 install_binary_or_fallback() {
   if [[ "$MODE" == "binary" ]]; then
-    echo ">>> 正在从 ${GH_REPO} Releases 下载预编译 Caddy (${ARCH})..."
+    echo ">>> 正在从 ${GH_REPO} Releases (${RELEASE_TAG}) 下载预编译 Caddy (${ARCH})..."
     TMP_DIR="$(mktemp -d)"
-    BASE_URL="https://github.com/${GH_REPO}/releases/download/latest"
+    BASE_URL="https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}"
     if curl -fsSL "${BASE_URL}/caddy-linux-${ARCH}" -o "${TMP_DIR}/caddy-linux-${ARCH}" && \
        curl -fsSL "${BASE_URL}/caddy-linux-${ARCH}.sha256" -o "${TMP_DIR}/caddy-linux-${ARCH}.sha256"; then
       (cd "$TMP_DIR" && sha256sum -c "caddy-linux-${ARCH}.sha256")
       install -m 0755 "${TMP_DIR}/caddy-linux-${ARCH}" /usr/local/bin/caddy
       rm -rf "$TMP_DIR"
     else
-      echo ">>> 未获取到预编译 Release 二进制，自动回退至本机源码编译..."
+      echo ">>> 未获取到预编译 Release (${RELEASE_TAG}) 二进制，自动回退至本机源码编译..."
       rm -rf "$TMP_DIR"
       install_from_source
     fi
@@ -157,7 +167,7 @@ if [[ "$ACTION" == "update" ]]; then
   install_base_deps
   install_binary_or_fallback
   systemctl restart caddy
-  echo ">>> Caddy Naive-UoT 二进制已更新并重启完成！当前版本:"
+  echo ">>> Caddy Naive-UoT 二进制 (${RELEASE_TAG}) 已更新并重启完成！当前版本:"
   /usr/local/bin/caddy version
   exit 0
 fi

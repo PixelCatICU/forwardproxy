@@ -5,6 +5,11 @@ on:
     branches: [naive-uot]
     paths-ignore: ["**.md"]
   workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "可选：额外归档的固定版本 Tag（例如 v0.11.7-uot.2，留空则按 CADDY_VERSION 自动检查归档）"
+        required: false
+        default: ""
   schedule:
     - cron: "0 19 * * 0" # 每周一 03:00 (UTC+8) 自动同步上游并构建
 
@@ -80,20 +85,44 @@ jobs:
             (cd dist && sha256sum "caddy-linux-${arch}" > "caddy-linux-${arch}.sha256")
           done
 
-      - name: Publish Rolling Latest Release
+      - name: Publish Rolling Latest & Versioned Archive Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.version_tag }}
         run: |
           SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
           NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 (commit ${SHORT_SHA})"
+
+          # 1. 计算合法 Go Module 固定归档版本 Tag（如 Caddy v2.11.7 -> v0.11.7-uot.1）
+          MINOR_PATCH="${CADDY_VERSION#v2.}"
+          AUTO_VER_TAG="v0.${MINOR_PATCH}-uot.1"
+          ARCHIVE_TAG="${INPUT_TAG:-$AUTO_VER_TAG}"
+
+          if [[ -n "$INPUT_TAG" ]] && gh release view "$ARCHIVE_TAG" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${ARCHIVE_TAG}" -f sha="${SHA}" -F force=true >/dev/null || true
+            gh release upload "$ARCHIVE_TAG" dist/* --clobber
+            gh release edit "$ARCHIVE_TAG" --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (${ARCHIVE_TAG})" --notes "$NOTES"
+          elif ! gh release view "$ARCHIVE_TAG" >/dev/null 2>&1; then
+            echo "Creating versioned archive release ${ARCHIVE_TAG}..."
+            gh release create "$ARCHIVE_TAG" dist/* \
+              --target "${SHA}" \
+              --latest=false \
+              --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (${ARCHIVE_TAG})" \
+              --notes "$NOTES"
+          else
+            echo "Versioned archive ${ARCHIVE_TAG} already exists; keeping immutable snapshot for rollback."
+          fi
+
+          # 2. 更新滚动 latest Release
           if gh release view latest >/dev/null 2>&1; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="${SHA}" -F force=true >/dev/null || true
             gh release upload latest dist/* --clobber
-            gh release edit latest --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" --notes "$NOTES"
+            gh release edit latest --latest --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" --notes "$NOTES"
           else
             gh release create latest dist/* \
               --target "${SHA}" \
+              --latest \
               --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" \
               --notes "$NOTES"
           fi

@@ -11,7 +11,7 @@
 | **UDP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 `acl` 与 `ports` 规则校验每一个 UoT UDP 目标地址，默认拦截打向 `127.0.0.0/8`、RFC1918 私网、链路本地与组播地址的探测包 |
 | **句柄零泄漏回收** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新并实现 `CloseWrite()`，HTTP CONNECT 流关闭时立即释放底层 UDP 套接字与读写协程 |
 | **上游双补丁开箱即用** | 构建流程自动为指定 `CADDY_VERSION` 打入 `caddy-sing-quic-bbrv1.patch`（QUIC BBRv1）与 `caddy-read-idle-timeout.patch`（长连接读空闲覆盖） |
-| **自动化双架构 Release** | GitHub Actions 每周一定时同步上游 `naive` 分支，跑通 UoT 单元测试后自动发布 `linux-amd64` / `linux-arm64` 静态预编译二进制及 SHA256 校验文件 |
+| **滚动 `latest` + 版本归档双轨发版** | GitHub Actions 每周一自动同步上游并更新 `latest` 预编译包，同时在每次 `CADDY_VERSION` 升级时自动留存 `v0.<minor>.<patch>-uot.1` 历史归档版本供一键回退 |
 
 ## VPS 一键部署与维护
 
@@ -35,15 +35,19 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 
 可选参数：
 - `--user <username>` / `--pass <password>`：自定义认证凭据（省略则自动生成高强度随机凭据并保存至 `/etc/caddy/naive-credentials.txt`）
+- `--version <tag>`：指定安装的 Release 版本标签（默认 `latest`，例如 `--version v0.11.7-uot.1`）
 - `--build`：跳过预编译二进制，强制在 VPS 本机拉取 Go、Caddy 源码补丁与本分支通过 `xcaddy` 编译安装
-- `--update`：仅升级 `/usr/local/bin/caddy` 二进制并平滑重启服务，**保留**现有 `/etc/caddy/Caddyfile` 与账号密码
+- `--update`：仅升级或回退 `/usr/local/bin/caddy` 二进制并平滑重启服务，**保留**现有 `/etc/caddy/Caddyfile` 与账号密码
 - `--uninstall`：停止并卸载 `caddy.service` 与二进制（保留 `/etc/caddy` 配置目录防误删）
 
-### 3. 日常升级与状态检查
+### 3. 日常升级与版本回退
 
 ```bash
-# 升级到最新构建的 Caddy Naive-UoT 二进制
+# 升级到最新滚动构建的 Caddy Naive-UoT 二进制
 curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update
+
+# 回退到指定的历史稳定归档版本（例如 v0.11.7-uot.1）
+curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update --version v0.11.7-uot.1
 
 # 查看运行状态与保存的客户端接入配置
 systemctl status caddy
@@ -147,8 +151,8 @@ rm -rf "$WORK_DIR"
 - `uot.go`：UoT v1/v2 魔法域名分流、`guardedPacketConn`（ACL/端口检查 + 2 分钟读空闲超时）与 `CloseWrite()` 回收封装
 - `uot_test.go`：UoT 域名识别、v1/v2 UDP 回环收发、默认 ACL 阻断本机回环 SSRF、客户端断流防泄漏单元测试
 - `forwardproxy.go`：仅在 `ServeHTTP` 的 `CONNECT` 分支接入 6 行 `isUoTHost` 判断，最大限度降低与上游 `klzgrad/forwardproxy@naive` 的合并冲突
-- `scripts/install-naive-uot.sh`：VPS 一键部署、源码编译兜底、无损升级与卸载脚本
-- `.github/workflows/release-uot.yml`：每周自动同步上游并构建发布 `linux-amd64` / `linux-arm64` 预编译二进制
+- `scripts/install-naive-uot.sh`：VPS 一键部署、源码编译兜底、无损升级/回退（`--version`）与卸载脚本
+- `.github/workflows/release-uot.yml`：每周自动同步上游并发布滚动 `latest` 与 `v0.x.y-uot.1` 历史归档双架构二进制
 
 ## Upstream & License
 

@@ -694,10 +694,10 @@ do_install() {
   install -d -o caddy -g caddy -m 0750 /var/log/caddy
   chown -R caddy:caddy /var/lib/caddy /var/log/caddy
 
-  local proto_line="" redirect_block="" redirect_target="https://${DOMAIN}"
+  local servers_block="" redirect_block="" redirect_target="https://${DOMAIN}"
   local site_addrs q_email q_user q_pass q_mask
   if [[ "$NO_H3" -eq 1 ]]; then
-    proto_line=$'\t\tprotocols h1 h2\n'
+    servers_block=$'\tservers {\n\t\tprotocols h1 h2\n\t}\n'
   fi
   if [[ "$PORT" == "443" ]]; then
     site_addrs=":443, ${DOMAIN}"
@@ -723,12 +723,7 @@ EOF
   cat >"$CADDYFILE" <<EOF
 {
 	order forward_proxy before reverse_proxy
-	servers {
-${proto_line}		timeouts {
-			read_body 15s
-		}
-	}
-	log {
+${servers_block}	log {
 		output file /var/log/caddy/error.log {
 			roll_size 10MiB
 			roll_keep 3

@@ -26,6 +26,7 @@ RELEASE_TAG="${RELEASE_TAG:-latest}"
 
 MODE="binary"
 ACTION="install"
+INTERACTIVE=1
 DOMAIN=""
 EMAIL=""
 MASK_SITE=""
@@ -52,6 +53,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --domain)
       DOMAIN="${2:-}"
+      INTERACTIVE=0
       shift 2
       ;;
     --email)
@@ -99,6 +101,10 @@ case "$ARCH_RAW" in
     exit 1
     ;;
 esac
+
+has_controlling_tty() {
+  ( : </dev/tty ) 2>/dev/null
+}
 
 install_base_deps() {
   if command -v apt-get >/dev/null 2>&1; then
@@ -172,26 +178,26 @@ if [[ "$ACTION" == "update" ]]; then
   exit 0
 fi
 
-# 交互式读取参数 (使用 /dev/tty 兼容 curl | sudo bash 管道执行)
+# 交互式读取参数 (仅在未传入 --domain 且真实存在控制终端 /dev/tty 时提示)
 if [[ -z "$DOMAIN" ]]; then
-  if [[ -r /dev/tty ]]; then
+  if has_controlling_tty; then
     read -rp "请输入已解析到本机的域名 (务必关闭 Cloudflare 小黄云): " DOMAIN </dev/tty
   fi
   if [[ -z "$DOMAIN" ]]; then
-    echo "错误: 域名不能为空 (可通过 --domain 传入)"
+    echo "错误: 域名不能为空 (非交互环境请通过 --domain 传入)"
     exit 1
   fi
 fi
 
 if [[ -z "$EMAIL" ]]; then
-  if [[ -r /dev/tty ]]; then
+  if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
     read -rp "请输入 ACME 证书通知邮箱 [默认: admin@${DOMAIN}]: " EMAIL </dev/tty
   fi
   EMAIL="${EMAIL:-admin@${DOMAIN}}"
 fi
 
 if [[ -z "$MASK_SITE" ]]; then
-  if [[ -r /dev/tty ]]; then
+  if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
     read -rp "请输入反代伪装目标站点 [默认: https://www.lovense.com]: " MASK_SITE </dev/tty
   fi
   MASK_SITE="${MASK_SITE:-https://www.lovense.com}"
@@ -239,7 +245,7 @@ cat >/etc/caddy/Caddyfile <<EOF
 		probe_resistance
 	}
 	reverse_proxy ${MASK_SITE} {
-		header_up Host {upstream_hostport}
+		header_up Host {http.reverse_proxy.upstream.host}
 	}
 }
 EOF
@@ -257,6 +263,7 @@ Requires=network-online.target
 Type=notify
 User=caddy
 Group=caddy
+Environment=HOME=/var/lib/caddy
 ExecStart=/usr/local/bin/caddy run --environ --config /etc/caddy/Caddyfile
 ExecReload=/usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --force
 TimeoutStopSec=5s

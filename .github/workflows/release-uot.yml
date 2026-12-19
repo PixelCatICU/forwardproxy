@@ -62,8 +62,7 @@ jobs:
       - name: Run UoT v1/v2 & ACL Unit Tests
         run: |
           WORK_DIR="$(mktemp -d)"
-          go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.caddy-bbr"
-          mv go.work go.work.sum "$WORK_DIR/" 2>/dev/null || mv go.work "$WORK_DIR/"
+          (cd "$WORK_DIR" && go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.caddy-bbr")
           GOWORK="$WORK_DIR/go.work" go test -v -run TestUoT .
           rm -rf "$WORK_DIR"
 
@@ -85,14 +84,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 (commit $(git rev-parse --short HEAD))"
+          SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 (commit ${SHORT_SHA})"
           if gh release view latest >/dev/null 2>&1; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="${SHA}" -F force=true >/dev/null || true
             gh release upload latest dist/* --clobber
             gh release edit latest --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" --notes "$NOTES"
           else
-            git tag -f latest
-            git push origin -f latest
             gh release create latest dist/* \
+              --target "${SHA}" \
               --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" \
               --notes "$NOTES"
           fi

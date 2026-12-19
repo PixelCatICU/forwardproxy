@@ -97,7 +97,7 @@ cd forwardproxy
 
 CADDY_VER="$(tr -d '[:space:]' < CADDY_VERSION)"
 git clone --depth 1 -b "$CADDY_VER" https://github.com/caddyserver/caddy.git .caddy-bbr
-git -C .caddy-bbr apply ../caddy-sing-quic-bbrv1.patch ../caddy-read-idle-timeout.patch
+git -C .caddy-bbr apply "$PWD/caddy-sing-quic-bbrv1.patch" "$PWD/caddy-read-idle-timeout.patch"
 
 go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
 CGO_ENABLED=0 xcaddy build "$CADDY_VER" \

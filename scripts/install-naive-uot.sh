@@ -2,45 +2,148 @@
 set -euo pipefail
 
 # ==============================================================================
-# Caddy + forwardproxy (NaiveProxy + sing-quic BBRv1 + UoT v1/v2) 一键部署脚本
+# Caddy + forwardproxy (NaiveProxy + sing-quic BBRv1 + UoT v1/v2) 一键管理脚本
 # 仓库: https://github.com/PixelCatICU/forwardproxy (分支: naive-uot)
 #
 # 用法:
-#   1. 交互式极速安装 (默认拉取 GitHub Releases latest 预编译二进制并校验 SHA256):
+#   1. 交互式菜单 (推荐):
 #      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash
 #
-#   2. 强制在本机拉取源码 + Caddy 补丁通过 xcaddy 编译安装:
-#      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --build
+#   2. 非交互式极速安装 (拉取 GitHub Releases latest 并校验 SHA256):
+#      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | \
+#        sudo bash -s -- --domain proxy.example.com --mask https://fedoraproject.org
 #
-#   3. 非交互式安装:
-#      sudo bash install-naive-uot.sh --domain proxy.example.com --email admin@example.com --mask https://www.lovense.com
-#
-#   4. 仅升级或回退 Caddy 二进制 (保留现有 Caddyfile 与账号密码):
-#      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update
-#      curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update --version v0.11.7-uot.1
+#   3. 强制源码编译 / 指定版本更新或回退 / 导出配置:
+#      sudo bash install-naive-uot.sh --build --domain proxy.example.com
+#      sudo bash install-naive-uot.sh --update --version v0.11.7-uot.1
+#      sudo bash install-naive-uot.sh --export-config
 # ==============================================================================
 
 GH_REPO="${GH_REPO:-PixelCatICU/forwardproxy}"
 GH_BRANCH="${GH_BRANCH:-naive-uot}"
 RELEASE_TAG="${RELEASE_TAG:-latest}"
+ENV_FILE="/etc/caddy/naive-uot.env"
+CADDYFILE="/etc/caddy/Caddyfile"
+CRED_FILE="/etc/caddy/naive-credentials.txt"
+CERT_BASE="/var/lib/caddy/.local/share/caddy/certificates"
 
 MODE="binary"
-ACTION="install"
+ACTION="auto"
 INTERACTIVE=1
 DOMAIN=""
 EMAIL=""
+PORT="443"
 MASK_SITE=""
 NAIVE_USER=""
 NAIVE_PASS=""
+NO_H3=0
+HTTP_REDIRECT=1
 
+# ------------------------------------------------------------------------------
+# 颜色与输出辅助
+# ------------------------------------------------------------------------------
+if [[ -z "${NO_COLOR:-}" ]] && [[ -t 1 || -t 2 ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_DIM=$'\033[2m'
+  C_RED=$'\033[31m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_BLUE=$'\033[34m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_RED="" C_GREEN="" C_YELLOW="" C_BLUE="" C_CYAN=""
+fi
+
+info()    { printf '%b%s%b\n' "$C_BLUE" "$*" "$C_RESET"; }
+success() { printf '%b%s%b\n' "$C_GREEN" "$*" "$C_RESET"; }
+warn()    { printf '%b%s%b\n' "$C_YELLOW" "$*" "$C_RESET" >&2; }
+error()   { printf '%b%s%b\n' "$C_RED" "$*" "$C_RESET" >&2; }
+
+has_controlling_tty() {
+  ( : </dev/tty ) 2>/dev/null
+}
+
+read_tty() {
+  local prompt="$1"
+  local default_val="${2:-}"
+  local out=""
+  if has_controlling_tty; then
+    read -rp "$prompt" out </dev/tty || true
+  fi
+  if [[ -z "$out" ]]; then
+    out="$default_val"
+  fi
+  printf '%s' "$out"
+}
+
+pause_tty() {
+  if has_controlling_tty; then
+    read -rp "按回车键返回菜单..." _ </dev/tty || true
+  fi
+}
+
+show_help() {
+  cat <<EOF
+用法: sudo bash install-naive-uot.sh [选项]
+
+操作模式:
+  --menu                打开交互式状态仪表盘与管理菜单 (无参数且有终端时默认进入)
+  --install             安装或重装 NaiveProxy + UoT
+  --update              仅升级或回退 Caddy 二进制 (保留 Caddyfile 与账号密码)
+  --export-config       导出客户端配置 (naive+https:// 链接、sing-box UoT v2 JSON、可选二维码)
+  --bbr                 开启 BBR 与 UDP/QUIC 缓冲区优化
+  --logs                查看 Caddy 服务状态与最近日志
+  --uninstall           卸载 Caddy Naive-UoT 服务
+  -h, --help            显示此帮助信息
+
+安装选项:
+  --build               强制从源码 + Caddy BBRv1/IdleTimeout 补丁本地编译
+  --version <tag>       指定 GitHub Release 版本或分支 (默认: latest)
+  --domain <domain>     绑定域名 (传入后自动进入非交互安装)
+  --email <email>       ACME 证书通知邮箱 (默认: admin@<domain>)
+  --port <port>         HTTPS 监听端口 (默认: 443)
+  --mask <url>          伪装反向代理目标 (默认: https://www.lovense.com)
+  --user <username>     指定认证用户名 (默认随机生成)
+  --pass <password>     指定认证密码 (默认随机生成)
+  --no-h3               禁用 HTTP/3 (仅 h1 h2)，释放 UDP 端口供 Hysteria2 等共存
+  --no-http-redirect    禁用 :80 HTTP 到 HTTPS 的 308 跳转
+  --http-redirect       启用 :80 HTTP 到 HTTPS 的 308 跳转 (默认开启)
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# 参数解析
+# ------------------------------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --menu)
+      ACTION="menu"
+      shift
+      ;;
+    --install)
+      ACTION="install"
+      shift
+      ;;
     --build)
       MODE="source"
+      if [[ "$ACTION" == "auto" ]]; then ACTION="install"; fi
       shift
       ;;
     --update)
       ACTION="update"
+      shift
+      ;;
+    --export-config)
+      ACTION="export"
+      shift
+      ;;
+    --bbr)
+      ACTION="bbr"
+      shift
+      ;;
+    --logs)
+      ACTION="logs"
       shift
       ;;
     --uninstall)
@@ -54,10 +157,15 @@ while [[ $# -gt 0 ]]; do
     --domain)
       DOMAIN="${2:-}"
       INTERACTIVE=0
+      if [[ "$ACTION" == "auto" ]]; then ACTION="install"; fi
       shift 2
       ;;
     --email)
       EMAIL="${2:-}"
+      shift 2
+      ;;
+    --port)
+      PORT="${2:-443}"
       shift 2
       ;;
     --mask)
@@ -72,24 +180,33 @@ while [[ $# -gt 0 ]]; do
       NAIVE_PASS="${2:-}"
       shift 2
       ;;
+    --no-h3)
+      NO_H3=1
+      shift
+      ;;
+    --http-redirect)
+      HTTP_REDIRECT=1
+      shift
+      ;;
+    --no-http-redirect)
+      HTTP_REDIRECT=0
+      shift
+      ;;
+    -h|--help)
+      show_help
+      exit 0
+      ;;
     *)
-      echo "未知参数: $1"
+      error "未知参数: $1"
+      show_help
       exit 1
       ;;
   esac
 done
 
 if [[ $EUID -ne 0 ]]; then
-  echo "错误: 请使用 root 权限运行此脚本 (sudo bash ...)"
+  error "错误: 请使用 root 权限运行此脚本 (sudo bash ...)"
   exit 1
-fi
-
-if [[ "$ACTION" == "uninstall" ]]; then
-  systemctl disable --now caddy 2>/dev/null || true
-  rm -f /etc/systemd/system/caddy.service /usr/local/bin/caddy /etc/sysctl.d/99-naive-uot.conf
-  systemctl daemon-reload
-  echo "已卸载 Caddy Naive-UoT 服务 (保留 /etc/caddy 配置目录，如需彻底清理请手动 rm -rf /etc/caddy /var/lib/caddy)。"
-  exit 0
 fi
 
 ARCH_RAW="$(uname -m)"
@@ -97,22 +214,181 @@ case "$ARCH_RAW" in
   x86_64|amd64) ARCH="amd64" ;;
   aarch64|arm64) ARCH="arm64" ;;
   *)
-    echo "不支持的 CPU 架构: $ARCH_RAW (仅支持 amd64 / arm64)"
+    error "不支持的 CPU 架构: $ARCH_RAW (仅支持 amd64 / arm64)"
     exit 1
     ;;
 esac
 
-has_controlling_tty() {
-  ( : </dev/tty ) 2>/dev/null
+# ------------------------------------------------------------------------------
+# 状态读取与配置持久化
+# ------------------------------------------------------------------------------
+load_saved_config() {
+  if [[ -f "$ENV_FILE" ]]; then
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    return 0
+  fi
+  # 兼容旧版脚本未生成 naive-uot.env 的情况，尝试从 Caddyfile 解析
+  if [[ -f "$CADDYFILE" ]]; then
+    local site_line auth_line mask_line
+    site_line="$(grep -E '^:[0-9]+,' "$CADDYFILE" | head -n1 || true)"
+    if [[ -n "$site_line" ]]; then
+      PORT="${site_line#:}"
+      PORT="${PORT%%,*}"
+      DOMAIN="$(printf '%s' "$site_line" | sed -E 's/^:[0-9]+,[[:space:]]*([^[:space:]{]+).*/\1/')"
+    fi
+    auth_line="$(grep -E '^[[:space:]]*basic_auth[[:space:]]+' "$CADDYFILE" | head -n1 || true)"
+    if [[ -n "$auth_line" ]]; then
+      read -r _ NAIVE_USER NAIVE_PASS <<<"$auth_line"
+    fi
+    mask_line="$(grep -E '^[[:space:]]*reverse_proxy[[:space:]]+' "$CADDYFILE" | head -n1 || true)"
+    if [[ -n "$mask_line" ]]; then
+      MASK_SITE="$(printf '%s' "$mask_line" | awk '{print $2}')"
+    fi
+    if grep -qE 'protocols[[:space:]]+h1[[:space:]]+h2([[:space:]]|$)' "$CADDYFILE" 2>/dev/null; then
+      NO_H3=1
+    fi
+    return 0
+  fi
+  return 1
 }
 
+save_config() {
+  mkdir -p /etc/caddy
+  cat >"$ENV_FILE" <<EOF
+DOMAIN="${DOMAIN}"
+EMAIL="${EMAIL}"
+PORT="${PORT}"
+MASK_SITE="${MASK_SITE}"
+NAIVE_USER="${NAIVE_USER}"
+NAIVE_PASS="${NAIVE_PASS}"
+NO_H3="${NO_H3}"
+HTTP_REDIRECT="${HTTP_REDIRECT}"
+EOF
+  chmod 0600 "$ENV_FILE"
+}
+
+get_os_pretty() {
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    printf '%s' "${PRETTY_NAME:-Linux}"
+  else
+    uname -sr
+  fi
+}
+
+get_cert_days_left() {
+  local dom="$1"
+  [[ -z "$dom" ]] && { printf 'N/A'; return; }
+  local cert=""
+  if [[ -d "$CERT_BASE" ]]; then
+    cert="$(find "$CERT_BASE" -type f -name "${dom}.crt" 2>/dev/null | head -n1 || true)"
+  fi
+  if [[ -z "$cert" ]] || [[ ! -f "$cert" ]] || ! command -v openssl >/dev/null 2>&1; then
+    printf '未找到/待签发'
+    return
+  fi
+  local enddate end_ts now_ts days
+  enddate="$(openssl x509 -enddate -noout -in "$cert" 2>/dev/null | sed 's/^notAfter=//' || true)"
+  if [[ -z "$enddate" ]]; then
+    printf '解析失败'
+    return
+  fi
+  end_ts="$(date -d "$enddate" +%s 2>/dev/null || echo 0)"
+  now_ts="$(date +%s)"
+  if [[ "$end_ts" -le 0 ]]; then
+    printf '%s' "$enddate"
+    return
+  fi
+  days=$(( (end_ts - now_ts) / 86400 ))
+  if [[ "$days" -lt 0 ]]; then
+    printf '%b已过期 (%d 天)%b' "$C_RED" "$days" "$C_RESET"
+  elif [[ "$days" -lt 15 ]]; then
+    printf '%b剩余 %d 天%b' "$C_YELLOW" "$days" "$C_RESET"
+  else
+    printf '%b剩余 %d 天%b' "$C_GREEN" "$days" "$C_RESET"
+  fi
+}
+
+print_dashboard() {
+  local bbr svc_status caddy_ver
+  local d_domain="" d_port="443" d_no_h3="0"
+  if [[ -f "$ENV_FILE" ]] || [[ -f "$CADDYFILE" ]]; then
+    local DOMAIN="" EMAIL="" PORT="443" MASK_SITE="" NAIVE_USER="" NAIVE_PASS="" NO_H3=0 HTTP_REDIRECT=1
+    load_saved_config || true
+    d_domain="$DOMAIN"
+    d_port="$PORT"
+    d_no_h3="$NO_H3"
+  fi
+
+  bbr="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")"
+  if [[ "$bbr" == "bbr" ]]; then
+    bbr="${C_GREEN}bbr (已开启)${C_RESET}"
+  else
+    bbr="${C_YELLOW}${bbr} (未开启)${C_RESET}"
+  fi
+
+  if [[ -x /usr/local/bin/caddy ]]; then
+    caddy_ver="$(/usr/local/bin/caddy version 2>/dev/null | awk '{print $1}' || echo "已安装")"
+  else
+    caddy_ver="未安装"
+  fi
+
+  if systemctl is-active --quiet caddy 2>/dev/null; then
+    svc_status="${C_GREEN}运行中${C_RESET}"
+  elif [[ -f /etc/systemd/system/caddy.service ]]; then
+    svc_status="${C_YELLOW}已停止${C_RESET}"
+  else
+    svc_status="${C_DIM}未安装${C_RESET}"
+  fi
+
+  printf '\n%b============================================================%b\n' "$C_CYAN" "$C_RESET"
+  printf '%b  Caddy NaiveProxy + SagerNet UoT (v1/v2) 管理面板%b\n' "$C_BOLD" "$C_RESET"
+  printf '%b============================================================%b\n' "$C_CYAN" "$C_RESET"
+  printf '  系统环境 : %s (%s)\n' "$(get_os_pretty)" "$ARCH"
+  printf '  内核拥塞 : %b\n' "$bbr"
+  printf '  服务状态 : %b  |  Caddy: %s\n' "$svc_status" "$caddy_ver"
+  if [[ -n "$d_domain" ]]; then
+    local proto_label="H1/H2/H3 (TCP+UDP ${d_port})"
+    [[ "$d_no_h3" == "1" ]] && proto_label="H1/H2 (仅 TCP ${d_port}, 已释放 UDP)"
+    printf '  当前域名 : %s  |  %s\n' "$d_domain" "$proto_label"
+    printf '  TLS 证书 : %b\n' "$(get_cert_days_left "$d_domain")"
+  else
+    printf '  当前域名 : %b未配置%b\n' "$C_DIM" "$C_RESET"
+  fi
+  printf '%b------------------------------------------------------------%b\n' "$C_CYAN" "$C_RESET"
+}
+
+# ------------------------------------------------------------------------------
+# 系统依赖、BBR 与二进制安装
+# ------------------------------------------------------------------------------
 install_base_deps() {
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -y
-    apt-get install -y curl wget git ca-certificates tar xz-utils libcap2-bin
+    apt-get install -y curl wget git ca-certificates tar xz-utils libcap2-bin openssl
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y curl wget git ca-certificates tar xz libcap
+    dnf install -y curl wget git ca-certificates tar xz libcap openssl
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y curl wget git ca-certificates tar xz libcap openssl
   fi
+}
+
+enable_bbr() {
+  info ">>> 开启 TCP BBR 与 QUIC/UoT UDP 缓冲区优化..."
+  cat >/etc/sysctl.d/99-naive-uot.conf <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 2621440
+net.core.wmem_default = 2621440
+EOF
+  sysctl --system >/dev/null 2>&1 || true
+  local cc qd
+  cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")"
+  qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")"
+  success "当前拥塞控制: ${cc} | 队列算法: ${qd}"
 }
 
 install_from_source() {
@@ -120,7 +396,7 @@ install_from_source() {
   if [[ "$RELEASE_TAG" != "latest" ]]; then
     src_ref="$RELEASE_TAG"
   fi
-  echo ">>> 正在从源码 (${GH_REPO}@${src_ref}) 应用 Caddy BBRv1/IdleTimeout 补丁并编译..."
+  info ">>> 正在从源码 (${GH_REPO}@${src_ref}) 应用 Caddy BBRv1/IdleTimeout 补丁并编译..."
   GO_VER="$(curl -fsSL https://go.dev/VERSION?m=text | head -n1)"
   rm -rf /usr/local/go
   curl -fsSL "https://go.dev/dl/${GO_VER}.linux-${ARCH}.tar.gz" | tar -C /usr/local -xz
@@ -150,17 +426,18 @@ install_from_source() {
 
 install_binary_or_fallback() {
   if [[ "$MODE" == "binary" ]]; then
-    echo ">>> 正在从 ${GH_REPO} Releases (${RELEASE_TAG}) 下载预编译 Caddy (${ARCH})..."
-    TMP_DIR="$(mktemp -d)"
-    BASE_URL="https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}"
-    if curl -fsSL "${BASE_URL}/caddy-linux-${ARCH}" -o "${TMP_DIR}/caddy-linux-${ARCH}" && \
-       curl -fsSL "${BASE_URL}/caddy-linux-${ARCH}.sha256" -o "${TMP_DIR}/caddy-linux-${ARCH}.sha256"; then
-      (cd "$TMP_DIR" && sha256sum -c "caddy-linux-${ARCH}.sha256")
-      install -m 0755 "${TMP_DIR}/caddy-linux-${ARCH}" /usr/local/bin/caddy
-      rm -rf "$TMP_DIR"
+    info ">>> 正在从 ${GH_REPO} Releases (${RELEASE_TAG}) 下载预编译 Caddy (${ARCH})..."
+    local tmp_dir base_url
+    tmp_dir="$(mktemp -d)"
+    base_url="https://github.com/${GH_REPO}/releases/download/${RELEASE_TAG}"
+    if curl -fsSL "${base_url}/caddy-linux-${ARCH}" -o "${tmp_dir}/caddy-linux-${ARCH}" && \
+       curl -fsSL "${base_url}/caddy-linux-${ARCH}.sha256" -o "${tmp_dir}/caddy-linux-${ARCH}.sha256"; then
+      (cd "$tmp_dir" && sha256sum -c "caddy-linux-${ARCH}.sha256")
+      install -m 0755 "${tmp_dir}/caddy-linux-${ARCH}" /usr/local/bin/caddy
+      rm -rf "$tmp_dir"
     else
-      echo ">>> 未获取到预编译 Release (${RELEASE_TAG}) 二进制，自动回退至本机源码编译..."
-      rm -rf "$TMP_DIR"
+      warn ">>> 未获取到预编译 Release (${RELEASE_TAG}) 二进制，自动回退至本机源码编译..."
+      rm -rf "$tmp_dir"
       install_from_source
     fi
   else
@@ -169,74 +446,159 @@ install_binary_or_fallback() {
   setcap cap_net_bind_service=+ep /usr/local/bin/caddy
 }
 
-if [[ "$ACTION" == "update" ]]; then
-  install_base_deps
-  install_binary_or_fallback
-  systemctl restart caddy
-  echo ">>> Caddy Naive-UoT 二进制 (${RELEASE_TAG}) 已更新并重启完成！当前版本:"
-  /usr/local/bin/caddy version
-  exit 0
-fi
-
-# 交互式读取参数 (仅在未传入 --domain 且真实存在控制终端 /dev/tty 时提示)
-if [[ -z "$DOMAIN" ]]; then
-  if has_controlling_tty; then
-    read -rp "请输入已解析到本机的域名 (务必关闭 Cloudflare 小黄云): " DOMAIN </dev/tty
+# ------------------------------------------------------------------------------
+# 客户端配置导出 (含可选二维码)
+# ------------------------------------------------------------------------------
+export_client_config() {
+  if [[ -z "$DOMAIN" ]] || [[ -z "$NAIVE_USER" ]] || [[ -z "$NAIVE_PASS" ]]; then
+    if ! load_saved_config || [[ -z "$DOMAIN" ]] || [[ -z "$NAIVE_USER" ]]; then
+      error "未找到已部署的配置 (${ENV_FILE} / ${CADDYFILE})，请先执行安装。"
+      return 1
+    fi
   fi
-  if [[ -z "$DOMAIN" ]]; then
-    echo "错误: 域名不能为空 (非交互环境请通过 --domain 传入)"
-    exit 1
-  fi
-fi
 
-if [[ -z "$EMAIL" ]]; then
-  if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
-    read -rp "请输入 ACME 证书通知邮箱 [默认: admin@${DOMAIN}]: " EMAIL </dev/tty
-  fi
-  EMAIL="${EMAIL:-admin@${DOMAIN}}"
-fi
+  local uri="naive+https://${NAIVE_USER}:${NAIVE_PASS}@${DOMAIN}:${PORT}?padding=1#Naive-UoT"
 
-if [[ -z "$MASK_SITE" ]]; then
-  if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
-    read -rp "请输入反代伪装目标站点 [默认: https://www.lovense.com]: " MASK_SITE </dev/tty
-  fi
-  MASK_SITE="${MASK_SITE:-https://www.lovense.com}"
-fi
+  cat >"$CRED_FILE" <<EOF
+================================================================================
+ NaiveProxy + UoT (v1/v2) 接入信息
+================================================================================
+域名 (Domain)  : ${DOMAIN}
+端口 (Port)    : ${PORT}
+用户名 (User)  : ${NAIVE_USER}
+密码 (Password): ${NAIVE_PASS}
+伪装站 (Mask)  : ${MASK_SITE}
+HTTP/3         : $([[ "$NO_H3" == "1" ]] && echo "已禁用 (释放 UDP ${PORT})" || echo "已开启")
 
-NAIVE_USER="${NAIVE_USER:-u_$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8 || true)}"
-NAIVE_PASS="${NAIVE_PASS:-$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)}"
+1. Shadowrocket / NekoBox / Exclave 节点链接:
+   ${uri}
+   * Shadowrocket 节点编辑页 -> UDP Over TCP 推荐选 2 (sp.v2.udp-over-tcp.arpa)
 
-echo "[1/5] 安装基础依赖并开启 TCP BBR + QUIC/UoT 缓冲区优化..."
-install_base_deps
-
-cat >/etc/sysctl.d/99-naive-uot.conf <<'EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 16777216
-net.core.wmem_max = 16777216
-net.core.rmem_default = 2621440
-net.core.wmem_default = 2621440
+2. ImmortalWrt / sing-box (1.12+) 原生 Outbound 配置 (走 UoT v2):
+{
+  "type": "naive",
+  "tag": "naive-uot-out",
+  "server": "${DOMAIN}",
+  "server_port": ${PORT},
+  "username": "${NAIVE_USER}",
+  "password": "${NAIVE_PASS}",
+  "quic": false,
+  "tls": {
+    "enabled": true,
+    "server_name": "${DOMAIN}"
+  },
+  "udp_over_tcp": {
+    "enabled": true,
+    "version": 2
+  }
+}
+================================================================================
 EOF
-sysctl --system >/dev/null 2>&1 || true
+  chmod 0600 "$CRED_FILE"
+  cat "$CRED_FILE"
 
-echo "[2/5] 安装 Caddy (NaiveProxy + UoT v1/v2 + sing-quic BBRv1)..."
-install_binary_or_fallback
+  if command -v qrencode >/dev/null 2>&1; then
+    printf '\n%b节点二维码 (Shadowrocket 等客户端可扫码导入):%b\n' "$C_BOLD" "$C_RESET"
+    qrencode -t ANSIUTF8 -m 2 "$uri"
+  else
+    printf '\n%b提示: 安装 qrencode 后可在终端直接显示二维码 (apt/dnf install qrencode)。%b\n' "$C_DIM" "$C_RESET"
+  fi
+}
 
-echo "[3/5] 初始化用户目录与 /etc/caddy/Caddyfile..."
-id -u caddy &>/dev/null || useradd --system --home /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
-mkdir -p /etc/caddy /var/log/caddy /var/lib/caddy
-chown -R caddy:caddy /var/lib/caddy /var/log/caddy
+# ------------------------------------------------------------------------------
+# 核心动作实现
+# ------------------------------------------------------------------------------
+do_install() {
+  # 如果已有配置且通过菜单进入，可提示默认沿用
+  if [[ -z "$DOMAIN" ]]; then
+    if has_controlling_tty; then
+      DOMAIN="$(read_tty "请输入已解析到本机的域名 (务必关闭 Cloudflare 小黄云): ")"
+    fi
+    if [[ -z "$DOMAIN" ]]; then
+      error "错误: 域名不能为空 (非交互环境请通过 --domain 传入)"
+      return 1
+    fi
+  fi
 
-cat >/etc/caddy/Caddyfile <<EOF
+  if [[ -z "$EMAIL" ]]; then
+    if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
+      EMAIL="$(read_tty "请输入 ACME 证书通知邮箱 [默认: admin@${DOMAIN}]: " "admin@${DOMAIN}")"
+    else
+      EMAIL="admin@${DOMAIN}"
+    fi
+  fi
+
+  if [[ -z "$MASK_SITE" ]]; then
+    if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
+      MASK_SITE="$(read_tty "请输入反代伪装目标站点 [默认: https://www.lovense.com]: " "https://www.lovense.com")"
+    else
+      MASK_SITE="https://www.lovense.com"
+    fi
+  fi
+  # 补全协议头
+  if [[ ! "$MASK_SITE" =~ ^https?:// ]]; then
+    MASK_SITE="https://${MASK_SITE}"
+  fi
+
+  if [[ -z "$NAIVE_USER" ]]; then
+    if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
+      local gen_user
+      gen_user="u_$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8 || true)"
+      NAIVE_USER="$(read_tty "请输入认证用户名 [默认随机: ${gen_user}]: " "$gen_user")"
+    else
+      NAIVE_USER="u_$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 8 || true)"
+    fi
+  fi
+
+  if [[ -z "$NAIVE_PASS" ]]; then
+    if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty; then
+      local gen_pass
+      gen_pass="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)"
+      NAIVE_PASS="$(read_tty "请输入认证密码 [默认随机生成]: " "$gen_pass")"
+    else
+      NAIVE_PASS="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)"
+    fi
+  fi
+
+  info "[1/5] 安装基础依赖并开启 TCP BBR + QUIC/UoT 缓冲区优化..."
+  install_base_deps
+  enable_bbr
+
+  info "[2/5] 安装 Caddy (NaiveProxy + UoT v1/v2 + sing-quic BBRv1)..."
+  install_binary_or_fallback
+
+  info "[3/5] 初始化用户目录与 /etc/caddy/Caddyfile..."
+  id -u caddy &>/dev/null || useradd --system --home /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
+  mkdir -p /etc/caddy /var/log/caddy /var/lib/caddy
+  chown -R caddy:caddy /var/lib/caddy /var/log/caddy
+
+  local servers_block="" redirect_block="" redirect_target="https://${DOMAIN}"
+  if [[ "$NO_H3" -eq 1 ]]; then
+    servers_block=$'\tservers {\n\t\tprotocols h1 h2\n\t}\n'
+  fi
+  if [[ "$PORT" != "443" ]]; then
+    redirect_target="https://${DOMAIN}:${PORT}"
+  fi
+  if [[ "$HTTP_REDIRECT" -eq 1 ]]; then
+    redirect_block=$(cat <<EOF
+
+:80 {
+	redir ${redirect_target}{uri} permanent
+}
+EOF
+)
+  fi
+
+  cat >"$CADDYFILE" <<EOF
 {
 	order forward_proxy before reverse_proxy
-	log {
+${servers_block}	log {
 		output file /var/log/caddy/error.log
 		level ERROR
 	}
 }
 
-:443, ${DOMAIN} {
+:${PORT}, ${DOMAIN} {
 	tls ${EMAIL}
 	forward_proxy {
 		basic_auth ${NAIVE_USER} ${NAIVE_PASS}
@@ -247,13 +609,14 @@ cat >/etc/caddy/Caddyfile <<EOF
 	reverse_proxy ${MASK_SITE} {
 		header_up Host {http.reverse_proxy.upstream.host}
 	}
-}
+}${redirect_block}
 EOF
-chmod 0600 /etc/caddy/Caddyfile
-chown caddy:caddy /etc/caddy/Caddyfile
+  chmod 0600 "$CADDYFILE"
+  chown caddy:caddy "$CADDYFILE"
+  save_config
 
-echo "[4/5] 注册并启动 systemd 服务..."
-cat >/etc/systemd/system/caddy.service <<'EOF'
+  info "[4/5] 注册并启动 systemd 服务..."
+  cat >/etc/systemd/system/caddy.service <<'EOF'
 [Unit]
 Description=Caddy with NaiveProxy + SagerNet UoT (v1/v2)
 After=network.target network-online.target
@@ -275,44 +638,169 @@ Restart=on-failure
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable --now caddy
-systemctl restart caddy
+  systemctl daemon-reload
+  systemctl enable --now caddy
+  systemctl restart caddy
 
-echo "[5/5] 生成客户端接入凭证 (/etc/caddy/naive-credentials.txt)..."
-cat >/etc/caddy/naive-credentials.txt <<EOF
-================================================================================
- NaiveProxy + UoT (v1/v2) 部署完成
-================================================================================
-域名 (Domain)  : ${DOMAIN}
-端口 (Port)    : 443
-用户名 (User)  : ${NAIVE_USER}
-密码 (Password): ${NAIVE_PASS}
-伪装站 (Mask)  : ${MASK_SITE}
-
-1. Shadowrocket / NekoBox / Exclave 节点链接:
-   naive+https://${NAIVE_USER}:${NAIVE_PASS}@${DOMAIN}:443?padding=1#Naive-UoT
-   * iOS Shadowrocket 请在节点编辑页打开「UDP 转发」(自动走 UoT v1)
-
-2. ImmortalWrt / sing-box (1.12+) 原生 Outbound 配置 (走 UoT v2):
-{
-  "type": "naive",
-  "tag": "naive-uot-out",
-  "server": "${DOMAIN}",
-  "server_port": 443,
-  "username": "${NAIVE_USER}",
-  "password": "${NAIVE_PASS}",
-  "quic": false,
-  "tls": {
-    "enabled": true,
-    "server_name": "${DOMAIN}"
-  },
-  "udp_over_tcp": {
-    "enabled": true,
-    "version": 2
-  }
+  info "[5/5] 生成客户端接入凭证 (${CRED_FILE})..."
+  export_client_config
 }
-================================================================================
-EOF
-chmod 0600 /etc/caddy/naive-credentials.txt
-cat /etc/caddy/naive-credentials.txt
+
+do_update() {
+  local tag="$RELEASE_TAG"
+  if [[ "$INTERACTIVE" -eq 1 ]] && has_controlling_tty && [[ "$ACTION" == "menu_update" ]]; then
+    tag="$(read_tty "请输入目标 Release tag (留空更新到 latest，如 v0.11.7-uot.1): " "latest")"
+  fi
+  RELEASE_TAG="$tag"
+  install_base_deps
+  install_binary_or_fallback
+  systemctl restart caddy
+  success ">>> Caddy Naive-UoT 二进制 (${RELEASE_TAG}) 已更新并重启完成！当前版本:"
+  /usr/local/bin/caddy version
+}
+
+do_logs() {
+  systemctl status caddy --no-pager -l || true
+  printf '\n%b--- 最近 /var/log/caddy/error.log ---%b\n' "$C_CYAN" "$C_RESET"
+  tail -n 30 /var/log/caddy/error.log 2>/dev/null || echo "暂无错误日志"
+}
+
+run_diag_script() {
+  local title="$1" url="$2"
+  warn "即将下载并执行第三方检测脚本: ${title}"
+  warn "来源: ${url}"
+  if has_controlling_tty; then
+    local ans
+    ans="$(read_tty "确认继续执行? [y/N]: " "n")"
+    if [[ ! "$ans" =~ ^[Yy]$ ]]; then
+      info "已取消。"
+      return 0
+    fi
+  fi
+  bash <(curl -fsSL "$url")
+}
+
+do_uninstall() {
+  systemctl disable --now caddy 2>/dev/null || true
+  rm -f /etc/systemd/system/caddy.service /usr/local/bin/caddy /etc/sysctl.d/99-naive-uot.conf
+  systemctl daemon-reload
+  if has_controlling_tty && [[ "$INTERACTIVE" -eq 1 ]]; then
+    local ans
+    ans="$(read_tty "是否同时删除配置与证书目录 (/etc/caddy 与 /var/lib/caddy)? [y/N]: " "n")"
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      rm -rf /etc/caddy /var/lib/caddy /var/log/caddy
+      success "已彻底卸载并清理所有配置与证书。"
+      return 0
+    fi
+  fi
+  success "已卸载 Caddy Naive-UoT 服务 (保留 /etc/caddy 与 /var/lib/caddy，如需彻底清理请手动删除)。"
+}
+
+# ------------------------------------------------------------------------------
+# 交互式菜单
+# ------------------------------------------------------------------------------
+run_menu() {
+  while true; do
+    print_dashboard
+    printf '  %b1)%b 安装 / 重装 NaiveProxy + UoT (预编译 Release)\n' "$C_BLUE" "$C_RESET"
+    printf '  %b2)%b 升级 / 回退 Caddy 二进制 (保留配置与账号)\n' "$C_BLUE" "$C_RESET"
+    printf '  %b3)%b 导出客户端配置 (链接 / sing-box JSON / 二维码)\n' "$C_BLUE" "$C_RESET"
+    printf '  %b4)%b 开启 / 刷新 BBR 与 UDP 缓冲区优化\n' "$C_BLUE" "$C_RESET"
+    printf '  %b5)%b IP 质量检测 %b(IP.Check.Place)%b\n' "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %b6)%b 流媒体解锁检测 %b(RegionRestrictionCheck)%b\n' "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %b7)%b 网络质量 / 回程检测 %b(Net.Check.Place)%b\n' "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
+    printf '  %b8)%b 查看服务状态与最近日志\n' "$C_BLUE" "$C_RESET"
+    printf '  %b9)%b 卸载 NaiveProxy + UoT\n' "$C_RED" "$C_RESET"
+    printf '  %b0)%b 退出\n' "$C_DIM" "$C_RESET"
+    printf '%b------------------------------------------------------------%b\n' "$C_CYAN" "$C_RESET"
+
+    local choice
+    choice="$(read_tty "请选择操作 [0-9]: " "0")"
+    case "$choice" in
+      1)
+        DOMAIN="" EMAIL="" MASK_SITE="" NAIVE_USER="" NAIVE_PASS=""
+        INTERACTIVE=1
+        do_install || true
+        pause_tty
+        ;;
+      2)
+        INTERACTIVE=1
+        ACTION="menu_update"
+        do_update || true
+        pause_tty
+        ;;
+      3)
+        DOMAIN="" NAIVE_USER="" NAIVE_PASS=""
+        export_client_config || true
+        pause_tty
+        ;;
+      4)
+        enable_bbr || true
+        pause_tty
+        ;;
+      5)
+        run_diag_script "IP 质量检测" "https://IP.Check.Place" || true
+        pause_tty
+        ;;
+      6)
+        run_diag_script "流媒体解锁检测" "https://raw.githubusercontent.com/lmc999/RegionRestrictionCheck/main/check.sh" || true
+        pause_tty
+        ;;
+      7)
+        run_diag_script "网络质量 / 回程检测" "https://Net.Check.Place" || true
+        pause_tty
+        ;;
+      8)
+        do_logs || true
+        pause_tty
+        ;;
+      9)
+        INTERACTIVE=1
+        do_uninstall || true
+        pause_tty
+        ;;
+      0)
+        exit 0
+        ;;
+      *)
+        warn "无效选项: ${choice}"
+        sleep 1
+        ;;
+    esac
+  done
+}
+
+# ------------------------------------------------------------------------------
+# 入口调度
+# ------------------------------------------------------------------------------
+case "$ACTION" in
+  auto)
+    if has_controlling_tty; then
+      run_menu
+    else
+      error "错误: 非交互环境下请指定操作参数 (如 --domain <域名>、--update 或 --help)"
+      exit 1
+    fi
+    ;;
+  menu)
+    run_menu
+    ;;
+  install)
+    do_install
+    ;;
+  update)
+    do_update
+    ;;
+  export)
+    export_client_config
+    ;;
+  bbr)
+    enable_bbr
+    ;;
+  logs)
+    do_logs
+    ;;
+  uninstall)
+    do_uninstall
+    ;;
+esac

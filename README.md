@@ -1,268 +1,158 @@
-# Secure forward proxy for the Caddy web server
+# Caddy `forwardproxy` — NaïveProxy + UoT (`naive-uot`)
 
-This package registers the `http.handlers.forward_proxy` module, which acts as an HTTPS proxy for accessing remote networks.
+基于上游 [`klzgrad/forwardproxy@naive`](https://github.com/klzgrad/forwardproxy/tree/naive) 维护的自建增强分支，在完整保留最新 NaïveProxy Padding 协议、`sing-quic` BBRv1 拥塞控制与认证隧道 24 小时空闲保活补丁的基础上，原生集成 **SagerNet UDP-over-TCP (UoT v1 / v2)** 转发、UDP ACL 防护、每周自动追新编译与 VPS 一键部署脚本。
 
-## :warning: Experimental!
+## 核心特性
 
-This module is EXPERIMENTAL. We need more users to test this module for bugs and weaknesses before we recommend its use from within surveilled networks or regions with active censorship. Do not rely on this code in situations where personal safety, freedom, or privacy are at risk.
+| 模块 | 说明 |
+| :--- | :--- |
+| **NaïveProxy 伪装与防探测** | 同步上游 `klzgrad/forwardproxy@naive`，支持 HTTP/2 与 HTTP/3 CONNECT 隧道、首 8 帧长度填充（Padding）与 `probe_resistance` 反主动探测 |
+| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配 ImmortalWrt `sing-box` / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1，适配 iOS Shadowrocket UDP 转发） |
+| **UDP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 `acl` 与 `ports` 规则校验每一个 UoT UDP 目标地址，默认拦截打向 `127.0.0.0/8`、RFC1918 私网、链路本地与组播地址的探测包 |
+| **句柄零泄漏回收** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新并实现 `CloseWrite()`，HTTP CONNECT 流关闭时立即释放底层 UDP 套接字与读写协程 |
+| **上游双补丁开箱即用** | 构建流程自动为指定 `CADDY_VERSION` 打入 `caddy-sing-quic-bbrv1.patch`（QUIC BBRv1）与 `caddy-read-idle-timeout.patch`（长连接读空闲覆盖） |
+| **自动化双架构 Release** | GitHub Actions 每周一定时同步上游 `naive` 分支，跑通 UoT 单元测试后自动发布 `linux-amd64` / `linux-arm64` 静态预编译二进制及 SHA256 校验文件 |
 
-**You can help by:**
+## VPS 一键部署与维护
 
-- Safely deploying this module
-- Trying to break it
-- Contributing to the code and tests in this repo to make it better
+适用系统：Debian 12+ / Ubuntu 22.04+（`amd64` / `arm64`，需 `root` 权限，域名需直接解析至 VPS IP 并关闭 Cloudflare 小黄云代理）。
 
-We are also seeking experienced maintainers who have experience with these kinds of technologies and who are interested in continuing its development.
+### 1. 交互式极速安装（推荐）
+默认从本仓库 [Releases (`latest`)](https://github.com/PixelCatICU/forwardproxy/releases/tag/latest) 拉取预编译二进制并校验 SHA256（若 Release 尚未生成则自动回退至本机源码编译）：
 
-**Expect breaking changes.**
-
-## Features
-
-- HTTP/1.1, HTTP/2, and HTTP/3 support
-- Authentication
-- Access control lists
-- Optional probe resistance
-- PAC file
-
-
-## Introduction
-
-This Caddy module allows you to use your web server as a proxy server, configurable by numerous HTTP clients such as operating systems, web browsers, mobile devices, and apps. However, the feature set of each client varies widely, as does their correctness and security guarantees. You will have to be aware of each clients' individual weaknesses or shortcomings.
-
-
-## Quick start
-
-First, you will have to know [how to use Caddy](https://caddyserver.com/docs/getting-started).
-
-Build Caddy with this plugin. You can add it from [Caddy's download page](https://caddyserver.com/download) or build it yourself with [xcaddy](https://github.com/caddyserver/xcaddy):
-
-```
-$ xcaddy build --with github.com/caddyserver/forwardproxy
+```bash
+curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash
 ```
 
-Most people prefer the [Caddyfile](https://caddyserver.com/docs/caddyfile) for configuration. You can stand up a simple, wide-open unauthenticated forward proxy like this:
+### 2. 非交互式参数安装
 
+```bash
+curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- \
+  --domain proxy.example.com \
+  --email admin@example.com \
+  --mask https://www.lovense.com
 ```
-example.com {
-	# UNAUTHENTICATED! USE ONLY FOR TESTING
-	forward_proxy
-}
+
+可选参数：
+- `--user <username>` / `--pass <password>`：自定义认证凭据（省略则自动生成高强度随机凭据并保存至 `/etc/caddy/naive-credentials.txt`）
+- `--build`：跳过预编译二进制，强制在 VPS 本机拉取 Go、Caddy 源码补丁与本分支通过 `xcaddy` 编译安装
+- `--update`：仅升级 `/usr/local/bin/caddy` 二进制并平滑重启服务，**保留**现有 `/etc/caddy/Caddyfile` 与账号密码
+- `--uninstall`：停止并卸载 `caddy.service` 与二进制（保留 `/etc/caddy` 配置目录防误删）
+
+### 3. 日常升级与状态检查
+
+```bash
+# 升级到最新构建的 Caddy Naive-UoT 二进制
+curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update
+
+# 查看运行状态与保存的客户端接入配置
+systemctl status caddy
+cat /etc/caddy/naive-credentials.txt
 ```
 
-(Obviously, replace `example.com` with your domain name which is pointed at your machine.)
+## 客户端接入配置
 
-The `forward_proxy` has a default [directive order](https://caddyserver.com/docs/caddyfile/directives#directive-order) of "after `file_server`". You may put it inside a `route` block or use the `order` global option to override this. The correct order is up to you and depends on your config. For example:
+### 1. ImmortalWrt / `sing-box` (1.12+，推荐 UoT v2)
+需使用带 `with_naive_outbound` 构建标签的 `sing-box` 核心。跨境晚高峰若运营商对 UDP 443 限速或丢包，建议保持 `"quic": false` 走 TCP HTTP/2 承载 UoT（也可将服务器 UDP 443 留给同域名的 Hysteria2 / TUIC 共存）：
 
-```
+```json
 {
-	order forward_proxy first
-}
-
-example.com {
-	# UNAUTHENTICATED! USE ONLY FOR TESTING
-	forward_proxy
+  "type": "naive",
+  "tag": "naive-uot-out",
+  "server": "proxy.example.com",
+  "server_port": 443,
+  "username": "YOUR_USER",
+  "password": "YOUR_PASSWORD",
+  "quic": false,
+  "tls": {
+    "enabled": true,
+    "server_name": "proxy.example.com"
+  },
+  "udp_over_tcp": {
+    "enabled": true,
+    "version": 2
+  }
 }
 ```
 
-This plugin enables [Caddy](https://caddyserver.com) to act as a forward proxy, with support for HTTP/3, HTTP/2, and HTTP/1.1 requests. HTTP/3 and HTTP/2 will usually improve performance due to multiplexing.
+### 2. iOS Shadowrocket（UoT v1）
+导入脚本输出的 `naive+https://` 链接，或手动新建 `HTTP2` 类型节点：
 
-Forward proxy plugin includes common features like Access Control Lists and authentication, as well as some unique features to assist with security and privacy. Default configuration of forward proxy is compliant with existing HTTP standards, but some features force plugin to exhibit non-standard but non-breaking behavior to preserve privacy.
-
-Probing resistance—one of the signature features of this plugin—attempts to hide the fact that your webserver is also a forward proxy, helping the proxy to stay under the radar. Eventually, forwardproxy plugin implemented a simple *reverse* proxy (`upstream https://user:password@next-hop.com` in Caddyfile) just so users may take advantage of `probe_resistance` when they need a reverse proxy (for example, to build a chain of proxies). Reverse proxy implementation will stay simple, and if you need a powerful reverse proxy, look into Caddy's standard `proxy` directive.
-
-For a complete list of features and their usage, see Caddyfile syntax:
-
-## Caddyfile Syntax (Server Configuration)
-
-The simplest way to enable the forward proxy without authentication just include the `forward_proxy` directive in your Caddyfile. However, this allows anyone to use your server as a proxy, which might not be desirable.
-
-In the Caddyfile the addresses must start with `:443` for the `forward_proxy` to work for proxy requests of all origins.
-
-Here's an example of all properties in use (note that the syntax is subject to change):
-
+```text
+naive+https://YOUR_USER:YOUR_PASSWORD@proxy.example.com:443?padding=1#Naive-UoT
 ```
-forward_proxy {
-	basic_auth user1 0NtCL2JPJBgPPMmlPcJ
-	basic_auth user2 密码
 
-	ports     80 443
-	hide_ip
-	hide_via
-	disable_insecure_upstreams_check
-	probe_resistance secret-link-kWWL9Q.com # alternatively you can use a real domain, such as caddyserver.com
-	serve_pac /secret-proxy.pac
+导入后进入节点编辑页，开启 **「UDP 转发 (UDP Relay)」**（Shadowrocket 会通过 `sp.udp-over-tcp.arpa` 发起 UoT v1 隧道，服务端自动识别接管）。
 
-	dial_timeout            30
+### 3. NekoBox / Exclave
+直接导入上述 `naive+https://...?padding=1` 链接即可使用。
 
-	max_idle_conns          50
-	max_idle_conns_per_host 2
+## 手动从源码编译
 
-	upstream https://user:password@extra-upstream-hop.com
+由于上游 `naive` 分支依赖针对指定 `CADDY_VERSION` 的两个 Caddy 核心补丁（`sing-quic` BBRv1 与 `IdleTimeoutsFromContext`），手动使用 `xcaddy` 编译时需先为 Caddy 源码打补丁并通过 `--replace` 指向本地补丁目录：
 
-	acl {
-		allow     *.caddyserver.com
-		deny      192.168.1.1/32 192.168.0.0/16 *.prohibitedsite.com *.localhost
-		allow     ::1/128 8.8.8.8 github.com *.github.io
-		allow_file /path/to/whitelist.txt
-		deny_file  /path/to/blacklist.txt
-		allow     all
-		deny      all # unreachable rule, remaining requests are matched by `allow all` above
+```bash
+git clone -b naive-uot https://github.com/PixelCatICU/forwardproxy.git
+cd forwardproxy
+
+CADDY_VER="$(tr -d '[:space:]' < CADDY_VERSION)"
+git clone --depth 1 -b "$CADDY_VER" https://github.com/caddyserver/caddy.git .caddy-bbr
+git -C .caddy-bbr apply ../caddy-sing-quic-bbrv1.patch ../caddy-read-idle-timeout.patch
+
+go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+CGO_ENABLED=0 xcaddy build "$CADDY_VER" \
+  --output ./caddy \
+  --replace "github.com/caddyserver/caddy/v2=$PWD/.caddy-bbr" \
+  --with "github.com/caddyserver/forwardproxy=$PWD"
+```
+
+运行 UoT v1/v2 与 ACL 单元测试：
+
+```bash
+WORK_DIR="$(mktemp -d)"
+(cd "$WORK_DIR" && go work init "$PWD" "$PWD/.caddy-bbr")
+GOWORK="$WORK_DIR/go.work" go test -v -run TestUoT .
+rm -rf "$WORK_DIR"
+```
+
+## 服务端 `Caddyfile` 参考示例
+
+```caddyfile
+{
+	order forward_proxy before reverse_proxy
+	log {
+		output file /var/log/caddy/error.log
+		level ERROR
+	}
+}
+
+:443, proxy.example.com {
+	tls admin@example.com
+	forward_proxy {
+		basic_auth YOUR_USER YOUR_PASSWORD
+		hide_ip
+		hide_via
+		probe_resistance
+		# 可选：自定义 ACL 与允许端口（对 TCP 与 UoT UDP 同时生效）
+		# ports 53 80 443
+	}
+	reverse_proxy https://www.lovense.com {
+		header_up Host {upstream_hostport}
 	}
 }
 ```
 
-(The square brackets `[ ]` indicate values you should replace; do not actually include the brackets.)
+## 目录与改动说明
 
-### Security
+- `uot.go`：UoT v1/v2 魔法域名分流、`guardedPacketConn`（ACL/端口检查 + 2 分钟读空闲超时）与 `CloseWrite()` 回收封装
+- `uot_test.go`：UoT 域名识别、v1/v2 UDP 回环收发、默认 ACL 阻断本机回环 SSRF、客户端断流防泄漏单元测试
+- `forwardproxy.go`：仅在 `ServeHTTP` 的 `CONNECT` 分支接入 6 行 `isUoTHost` 判断，最大限度降低与上游 `klzgrad/forwardproxy@naive` 的合并冲突
+- `scripts/install-naive-uot.sh`：VPS 一键部署、源码编译兜底、无损升级与卸载脚本
+- `.github/workflows/release-uot.yml`：每周自动同步上游并构建发布 `linux-amd64` / `linux-arm64` 预编译二进制
 
-- `basic_auth [user] [password]`  
-  Sets basic HTTP auth credentials. This property may be repeated multiple times. Note that this is different from Caddy's built-in `basic_auth` directive. BE SURE TO CHECK THE NAME OF THE SITE THAT IS REQUESTING CREDENTIALS BEFORE YOU ENTER THEM.
+## Upstream & License
 
-  Default: no authentication required.
-- `probe_resistance [secretlink.tld]`  
-  Attempts to hide the fact that the site is a forward proxy.
-  Proxy will no longer respond with "407 Proxy Authentication Required" if credentials are incorrect or absent,
-  and will attempt to mimic a generic Caddy web server as if the forward proxy is not enabled.
-
-  Probing resistance works (and makes sense) only if `basic_auth` is set up.
-  To use your proxy with probe resistance, supply your `basic_auth` credentials to your client configuration.
-  If your proxy client(browser, operating system, browser extension, etc)
-  allows you to preconfigure credentials, and sends credentials preemptively, you do not need secret link.
-
-  If your proxy client does not preemptively send credentials, you will have to visit your secret link in your browser to trigger the authentication.
-  Make sure that specified domain name is visitable, does not contain uppercase characters, does not start with dot, etc.
-  Only this address will trigger a 407 response, prompting browsers to request credentials from user and cache them for the rest of the session.
-
-  Default: no probing resistance.
-- `disable_insecure_upstreams_check`  
-  Disables the check for insecure (HTTP) upstreams. By default, forwardproxy will refuse to connect to upstreams that are not using TLS. This option disables that check.
-
-  Default: check for insecure upstreams.
-
-### Privacy
-
-- `hide_ip`  
-  If set, forwardproxy will not add user's IP to "Forwarded:" header.
-  
-  WARNING: there are other side-channels in your browser, that you might want to eliminate, such as WebRTC, see [here](https://www.ivpn.net/knowledgebase/158/My-IP-is-being-leaked-by-WebRTC-How-do-I-disable-it.html) how to disable it.
-  
-  Default: no hiding; `Forwarded: for="useraddress"` will be sent out.
-- `hide_via`  
-  If set, forwardproxy will not add Via header, and prevents simple way to detect proxy usage.
-
-  WARNING: there are other side-channels to determine this.
-
-  Default: no hiding; Header in form of `Via: 2.0 caddy` will be sent out.
-
-### Access Control
-
-- `ports [integer] [integer]...`  
-  Specifies ports forwardproxy will whitelist for all requests. Other ports will be forbidden.
-
-  Default: no restrictions.
--     acl {  
-    	acl_directive  
-    	...  
-    	acl_directive  
-      }
-  Specifies **order** and rules for allowed destination IP networks, IP addresses and hostnames.
-  The hostname in each forwardproxy request will be resolved to an IP address,
-  and caddy will check the IP address and hostname against the directives in order until a directive matches the request.
-  
-  `acl_directive` may be:  
-    - `allow [ip or subnet or hostname] [ip or subnet or hostname]...`
-    - `allow_file /path/to/whitelist.txt`
-    - `deny [ip or subnet or hostname] [ip or subnet or hostname]...`
-    - `deny_file /path/to/blacklist.txt`
-  
-  If you don't want unmatched requests to be subject to the default policy, you could finish
-  your acl rules with one of the following to specify action on unmatched requests:
-    - `allow all`
-    - `deny all`
-
-  For `hostname`, you can specify `*.` as a prefix to match domain and subdomains. For example,
-  `*.caddyserver.com` will match `caddyserver.com`, `subdomain.caddyserver.com`, but not `fakecaddyserver.com`.
-  Note that hostname rules, matched early in the chain, will override later IP rules,
-  so it is advised to put IP rules first, unless domains are highly trusted and should override the
-  IP rules. Also note that domain-based blacklists are easily circumventable by directly specifying the IP.
-  
-  For `allow_file`/`deny_file` directives, syntax is the same, and each entry must be separated by newline.
-  
-  This policy applies to all requests except requests to the proxy's own domain and port.
-  Whitelisting/blacklisting of ports on per-host/IP basis is not supported.
-
-  Default policy:
-
-  ```
-  acl {  
-  	deny 10.0.0.0/8 127.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128 fe80::/10  
-  	allow all  
-  }
-  ```
-  
-  Default deny rules intend to prohibit access to localhost and local networks and may be expanded in future.
-
-### Timeouts
-
-- `dial_timeout [integer]`  
-  Sets timeout (in seconds) for establishing TCP connection to target website. Affects all requests.
-
-  Default: 30 seconds.
-
-### Pooling
-
-By default, forwardproxy will reuse connections by using Go's built-in connection pooling mechanism. You can adjust the maximum number of idle connections to keep open:
-
-- `max_idle_conns [integer]`
-  Sets the maximum number of idle connections to keep open, globally. Set to -1 for no global limit. See https://pkg.go.dev/net/http#Transport.MaxIdleConns
-  Default: 50.
-
-- `max_idle_conns_per_host [integer]`
-  Sets the maximum number of idle connections to keep open _per host_. See https://pkg.go.dev/net/http#Transport.MaxIdleConnsPerHost
-  Default: 0, which uses Go's default of 2.
-
-### Other
-
-- `serve_pac [/path.pac]`  
-  Generate (in-memory) and serve a [Proxy Auto-Config](https://en.wikipedia.org/wiki/Proxy_auto-config) file on given path. If no path is provided, the PAC file will be served at `/proxy.pac`. NOTE: If you enable probe_resistance, your PAC file should also be served at a secret location; serving it at a predictable path can easily defeat probe resistance.
-
-  Default: no PAC file will be generated or served by Caddy (you still can manually create and serve proxy.pac like a regular file).
-- `upstream [https://username:password@upstreamproxy.site:443]`  
-  Sets upstream proxy to route all forwardproxy requests through it.
-  This setting does not affect non-forwardproxy requests nor requests with wrong credentials.
-  Upstream is incompatible with `acl` and `ports` subdirectives.
-
-  Supported schemes to remote host: https.
-
-  Supported schemes to localhost: socks5, http, https (certificate check is ignored).
-
-  Default: no upstream proxy.
-
-## Get forwardproxy
-### Download prebuilt binary
-Binaries are at https://caddyserver.com/download  
-Don't forget to add `http.forwardproxy` plugin.
-
-### Build from source
-
-0. Install latest Golang 1.20 or above and set `export GO111MODULE=on`
-1. `go install github.com/caddyserver/forwardproxy/cmd/caddy@latest`  
-   Built `caddy` binary will be stored in $GOPATH/bin.  
-
-## Client Configuration
-
-Please be aware that client support varies widely, and there are edge cases where clients may not use the proxy when it should or could. It's up to you to be aware of these limitations.
-
-The basic configuration is simply to use your site address and port (usually for all protocols - HTTP, HTTPS, etc). You can also specify the .pac file if you enabled that.
-
-Read [this blog post](https://sfrolov.io/2017/08/secure-web-proxy-client-en) about how to configure your specific client.
-
-## License
-
-Licensed under the [Apache License](LICENSE)
-
-## Disclaimers
-
-USE AT YOUR OWN RISK. THIS IS DELIVERED AS-IS. By using this software, you agree and assert that authors, maintainers, and contributors of this software are not responsible or liable for any risks, costs, or problems you may encounter. Consider your threat model and be smart. If you find a flaw or bug, please submit a patch and help make things better!
-
-Initial version of this plugin was developed by Google. This is not an official Google product.
+- Upstream NaïveProxy fork: [`klzgrad/forwardproxy@naive`](https://github.com/klzgrad/forwardproxy/tree/naive) & [`klzgrad/naiveproxy`](https://github.com/klzgrad/naiveproxy)
+- Upstream Caddy plugin: [`caddyserver/forwardproxy`](https://github.com/caddyserver/forwardproxy)
+- UoT wire protocol package: [`sagernet/sing/common/uot`](https://github.com/SagerNet/sing/tree/main/common/uot)
+- Licensed under the [Apache License 2.0](LICENSE).

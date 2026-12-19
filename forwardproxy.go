@@ -330,7 +330,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		if hostPort == "" {
 			hostPort = r.Host
 		}
-		targetConn, err := h.dialContextCheckACL(ctx, "tcp", hostPort)
+		var targetConn net.Conn
+		if uotVer, isUoT := isUoTHost(hostPort); isUoT {
+			targetConn, err = h.dialUoT(ctx, uotVer, 2*time.Minute)
+		} else {
+			targetConn, err = h.dialContextCheckACL(ctx, "tcp", hostPort)
+		}
 		if err != nil {
 			return err
 		}

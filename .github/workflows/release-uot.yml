@@ -1,0 +1,98 @@
+name: Build & Release Naive-UoT
+
+on:
+  push:
+    branches: [naive-uot]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 19 * * 0" # 每周一 03:00 (UTC+8) 自动同步上游并构建
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  sync_and_build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: naive-uot
+          fetch-depth: 0
+
+      - name: Sync upstream klzgrad/forwardproxy@naive
+        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/klzgrad/forwardproxy.git || true
+          git fetch upstream naive
+          if ! git merge-base --is-ancestor upstream/naive HEAD; then
+            echo "New upstream commits found, rebasing naive-uot onto upstream/naive..."
+            git rebase upstream/naive
+            git push origin naive-uot --force-with-lease
+          else
+            echo "Already up-to-date with upstream/naive."
+          fi
+
+      - name: Read CADDY_VERSION
+        run: printf 'CADDY_VERSION=%s\n' "$(<CADDY_VERSION)" >> "$GITHUB_ENV"
+
+      - name: Checkout & Patch Caddy (sing-quic BBRv1 + read-idle-timeout)
+        uses: actions/checkout@v4
+        with:
+          repository: caddyserver/caddy
+          ref: ${{ env.CADDY_VERSION }}
+          path: .caddy-bbr
+
+      - name: Apply klzgrad Caddy patches
+        run: |
+          git -C .caddy-bbr apply \
+            "$GITHUB_WORKSPACE/caddy-sing-quic-bbrv1.patch" \
+            "$GITHUB_WORKSPACE/caddy-read-idle-timeout.patch"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "^1.26.x"
+
+      - name: Run UoT v1/v2 & ACL Unit Tests
+        run: |
+          WORK_DIR="$(mktemp -d)"
+          go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.caddy-bbr"
+          mv go.work go.work.sum "$WORK_DIR/" 2>/dev/null || mv go.work "$WORK_DIR/"
+          GOWORK="$WORK_DIR/go.work" go test -v -run TestUoT .
+          rm -rf "$WORK_DIR"
+
+      - name: Install xcaddy & Build Linux Binaries (amd64 / arm64)
+        run: |
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          mkdir -p dist
+          for arch in amd64 arm64; do
+            echo "Building caddy-linux-${arch} (${CADDY_VERSION} + naive + UoT v1/v2 + sing-quic BBRv1)..."
+            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 \
+              ~/go/bin/xcaddy build "${CADDY_VERSION}" \
+              --output "dist/caddy-linux-${arch}" \
+              --replace "github.com/caddyserver/caddy/v2=${GITHUB_WORKSPACE}/.caddy-bbr" \
+              --with "github.com/caddyserver/forwardproxy=${GITHUB_WORKSPACE}"
+            (cd dist && sha256sum "caddy-linux-${arch}" > "caddy-linux-${arch}.sha256")
+          done
+
+      - name: Publish Rolling Latest Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 (commit $(git rev-parse --short HEAD))"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/* --clobber
+            gh release edit latest --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" --notes "$NOTES"
+          else
+            git tag -f latest
+            git push origin -f latest
+            gh release create latest dist/* \
+              --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" \
+              --notes "$NOTES"
+          fi

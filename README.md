@@ -124,6 +124,11 @@ rm -rf "$WORK_DIR"
 ```caddyfile
 {
 	order forward_proxy before reverse_proxy
+	servers {
+		timeouts {
+			read_body_idle 24h
+		}
+	}
 	log {
 		output file /var/log/caddy/error.log {
 			roll_size 10MiB

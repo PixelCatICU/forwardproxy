@@ -237,6 +237,10 @@ while [[ $# -gt 0 ]]; do
       NO_H3=1
       shift
       ;;
+    --enable-h3)
+      NO_H3=0
+      shift
+      ;;
     --http-redirect)
       HTTP_REDIRECT=1
       shift
@@ -472,6 +476,9 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 2621440
 net.core.wmem_default = 2621440
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 15
+net.ipv4.tcp_keepalive_probes = 5
 EOF
   sysctl --system >/dev/null 2>&1 || true
   local cc qd
@@ -694,10 +701,10 @@ do_install() {
   install -d -o caddy -g caddy -m 0750 /var/log/caddy
   chown -R caddy:caddy /var/lib/caddy /var/log/caddy
 
-  local servers_block="" redirect_block="" redirect_target="https://${DOMAIN}"
+  local proto_line="" redirect_block="" redirect_target="https://${DOMAIN}"
   local site_addrs q_email q_user q_pass q_mask
   if [[ "$NO_H3" -eq 1 ]]; then
-    servers_block=$'\tservers {\n\t\tprotocols h1 h2\n\t}\n'
+    proto_line=$'\t\tprotocols h1 h2\n'
   fi
   if [[ "$PORT" == "443" ]]; then
     site_addrs=":443, ${DOMAIN}"
@@ -723,7 +730,12 @@ EOF
   cat >"$CADDYFILE" <<EOF
 {
 	order forward_proxy before reverse_proxy
-${servers_block}	log {
+	servers {
+${proto_line}		timeouts {
+			read_body_idle 24h
+		}
+	}
+	log {
 		output file /var/log/caddy/error.log {
 			roll_size 10MiB
 			roll_keep 3
@@ -749,6 +761,19 @@ EOF
   chmod 0640 "$CADDYFILE"
   /usr/local/bin/caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null
   save_config
+
+  if [[ -d /etc/ssh/sshd_config.d ]] && [[ ! -f /etc/ssh/sshd_config.d/99-naive-keepalive.conf ]]; then
+    cat >/etc/ssh/sshd_config.d/99-naive-keepalive.conf <<'SSHEOF'
+ClientAliveInterval 20
+ClientAliveCountMax 6
+TCPKeepAlive yes
+SSHEOF
+    if sshd -t 2>/dev/null; then
+      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+    else
+      rm -f /etc/ssh/sshd_config.d/99-naive-keepalive.conf
+    fi
+  fi
 
   info "[4/5] 注册并启动加固版 systemd 服务..."
   cat >/etc/systemd/system/caddy.service <<'EOF'

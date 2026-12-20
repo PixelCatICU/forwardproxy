@@ -15,7 +15,7 @@
 
 ## VPS 一键部署与管理面板
 
-适用系统：Debian 12+ / Ubuntu 22.04+ / RHEL 9+ / Fedora（`amd64` / `arm64`，需 `root` 权限，域名需直接解析至 VPS IP 并关闭 Cloudflare 小黄云代理）。
+适用系统：Debian 12+ / Ubuntu 22.04+ / RHEL 9+ / Fedora（`systemd`）与 Alpine Linux（`OpenRC`）（`amd64` / `arm64`，需 `root` 权限，域名需直接解析至 VPS IP 并关闭 Cloudflare 小黄云代理）。
 
 ### 1. 交互式状态仪表盘与菜单（推荐）
 在终端直接运行会自动进入实时状态仪表盘（显示系统、BBR、Caddy 运行状态、HTTP/3 端口模式与 TLS 证书剩余天数），支持安装、预检回滚升级、配置与终端二维码导出、BBR 优化及 IP/流媒体/回程诊断：
@@ -159,7 +159,7 @@ rm -rf "$WORK_DIR"
 - `uot.go`：UoT v1/v2 魔法域名分流、`guardedPacketConn`（4-in-6 地址还原、扩展 SSRF 网段丢包拦截 + 2 分钟读空闲超时）、`CloseWrite()` 与 `io.ErrClosedPipe -> io.EOF` 封装
 - `uot_test.go`：UoT 域名识别、v1/v2（连接模式与复用模式）UDP 收发、原生 4 字节 IPv4 源地址断言、扩展 SSRF 拦截且复用流不断连、`io.EOF` 映射单元测试
 - `forwardproxy.go`：仅在 `ServeHTTP` 的 `CONNECT` 分支接入 6 行 `isUoTHost` 判断，最大限度降低与上游 `klzgrad/forwardproxy@naive` 的合并冲突
-- `scripts/install-naive-uot.sh`：带状态仪表盘与交互菜单的一键部署、隔离源码编译兜底、最小权限 systemd 加固、预检自动回滚升级（`--update`）与诊断脚本
+- `scripts/install-naive-uot.sh`：带状态仪表盘与交互菜单的一键部署、隔离源码编译兜底、最小权限 `systemd` / `OpenRC`（Alpine）双 init 支持、预检自动回滚升级（`--update`）与诊断脚本
 - `.github/workflows/release-uot.yml`：带 `concurrency` 锁的每周上游追新构建，发布滚动 `latest` 与自动递增的 `v0.x.y-uot.N` 历史归档双架构二进制
 
 ## Upstream & License

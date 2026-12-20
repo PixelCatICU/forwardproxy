@@ -276,6 +276,81 @@ case "$ARCH_RAW" in
     ;;
 esac
 
+detect_init_system() {
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    printf 'systemd'
+  elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+    printf 'openrc'
+  else
+    printf 'unknown'
+  fi
+}
+
+INIT_SYS="$(detect_init_system)"
+if [[ "$INIT_SYS" == "unknown" ]]; then
+  error "错误: 未检测到支持的 init 系统 (仅支持 systemd 与 OpenRC)"
+  exit 1
+fi
+
+ensure_caddy_user() {
+  if id -u caddy &>/dev/null; then
+    return 0
+  fi
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --home /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
+  elif command -v adduser >/dev/null 2>&1; then
+    getent group caddy >/dev/null 2>&1 || addgroup -S caddy
+    adduser -S -D -H -h /var/lib/caddy -s /sbin/nologin -G caddy caddy
+    install -d -o caddy -g caddy -m 0700 /var/lib/caddy
+  else
+    error "错误: 无法创建 caddy 系统用户 (缺少 useradd / adduser)"
+    return 1
+  fi
+}
+
+grant_bind_cap() {
+  local bin="${1:-/usr/local/bin/caddy}"
+  if [[ "$INIT_SYS" == "openrc" ]]; then
+    if ! command -v setcap >/dev/null 2>&1; then
+      error "错误: OpenRC 环境需要 setcap 为 caddy 授予 CAP_NET_BIND_SERVICE (请安装 libcap-setcap / libcap)"
+      return 1
+    fi
+    setcap cap_net_bind_service=+ep "$bin"
+  fi
+}
+
+svc_is_active() {
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    systemctl is-active --quiet caddy 2>/dev/null
+  else
+    rc-service caddy status >/dev/null 2>&1
+  fi
+}
+
+svc_is_installed() {
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    [[ -f /etc/systemd/system/caddy.service ]]
+  else
+    [[ -f /etc/init.d/caddy ]]
+  fi
+}
+
+svc_restart() {
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    systemctl restart caddy
+  else
+    rc-service caddy restart
+  fi
+}
+
+reload_sshd() {
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+  else
+    rc-service sshd reload 2>/dev/null || true
+  fi
+}
+
 # ------------------------------------------------------------------------------
 # 状态读取与配置持久化 (零 eval/source 纯键值解析)
 # ------------------------------------------------------------------------------
@@ -382,13 +457,26 @@ get_cert_days_left() {
     printf '未找到/待签发'
     return
   fi
-  local enddate end_ts now_ts days
+  local enddate iso_date end_ts now_ts days
   enddate="$(openssl x509 -enddate -noout -in "$cert" 2>/dev/null | sed 's/^notAfter=//' || true)"
   if [[ -z "$enddate" ]]; then
     printf '解析失败'
     return
   fi
   end_ts="$(date -d "$enddate" +%s 2>/dev/null || echo 0)"
+  if [[ "$end_ts" -le 0 ]]; then
+    # BusyBox/Alpine date 兼容: 将 "Mar  2 15:45:56 2027 GMT" 转为 "2027-03-02 15:45:56"
+    iso_date="$(awk -v s="$enddate" 'BEGIN {
+      m["Jan"]="01"; m["Feb"]="02"; m["Mar"]="03"; m["Apr"]="04";
+      m["May"]="05"; m["Jun"]="06"; m["Jul"]="07"; m["Aug"]="08";
+      m["Sep"]="09"; m["Oct"]="10"; m["Nov"]="11"; m["Dec"]="12";
+      n = split(s, a, /[[:space:]]+/);
+      if (n >= 4 && (a[1] in m)) printf "%04d-%s-%02d %s", a[4], m[a[1]], a[2], a[3];
+    }')"
+    if [[ -n "$iso_date" ]]; then
+      end_ts="$(date -u -d "$iso_date" +%s 2>/dev/null || echo 0)"
+    fi
+  fi
   now_ts="$(date +%s)"
   if [[ "$end_ts" -le 0 ]]; then
     printf '%s' "$enddate"
@@ -428,9 +516,9 @@ print_dashboard() {
     caddy_ver="未安装"
   fi
 
-  if systemctl is-active --quiet caddy 2>/dev/null; then
+  if svc_is_active; then
     svc_status="${C_GREEN}运行中${C_RESET}"
-  elif [[ -f /etc/systemd/system/caddy.service ]]; then
+  elif svc_is_installed; then
     svc_status="${C_YELLOW}已停止${C_RESET}"
   else
     svc_status="${C_DIM}未安装${C_RESET}"
@@ -439,7 +527,7 @@ print_dashboard() {
   printf '\n%b============================================================%b\n' "$C_CYAN" "$C_RESET"
   printf '%b  Caddy NaiveProxy + SagerNet UoT (v1/v2) 管理面板%b\n' "$C_BOLD" "$C_RESET"
   printf '%b============================================================%b\n' "$C_CYAN" "$C_RESET"
-  printf '  系统环境 : %s (%s)\n' "$(get_os_pretty)" "$ARCH"
+  printf '  系统环境 : %s (%s / %s)\n' "$(get_os_pretty)" "$ARCH" "$INIT_SYS"
   printf '  内核拥塞 : %b\n' "$bbr"
   printf '  服务状态 : %b  |  Caddy: %s\n' "$svc_status" "$caddy_ver"
   if [[ -n "$d_domain" ]]; then
@@ -464,11 +552,16 @@ install_base_deps() {
     dnf install -y curl wget git ca-certificates tar xz openssl
   elif command -v yum >/dev/null 2>&1; then
     yum install -y curl wget git ca-certificates tar xz openssl
+  elif command -v apk >/dev/null 2>&1; then
+    apk update
+    apk add --no-cache curl wget git ca-certificates tar xz openssl libcap-setcap 2>/dev/null \
+      || apk add --no-cache curl wget git ca-certificates tar xz openssl libcap
   fi
 }
 
 enable_bbr() {
   info ">>> 开启 TCP BBR 与 QUIC/UoT UDP 缓冲区优化..."
+  mkdir -p /etc/sysctl.d
   cat >/etc/sysctl.d/99-naive-uot.conf <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -480,7 +573,7 @@ net.ipv4.tcp_keepalive_time = 60
 net.ipv4.tcp_keepalive_intvl = 15
 net.ipv4.tcp_keepalive_probes = 5
 EOF
-  sysctl --system >/dev/null 2>&1 || true
+  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-naive-uot.conf >/dev/null 2>&1 || true
   local cc qd
   cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")"
   qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")"
@@ -494,12 +587,18 @@ build_from_source_to() {
     src_ref="$RELEASE_TAG"
   fi
   info ">>> 正在隔离构建目录从源码 (${GH_REPO}@${src_ref}) 编译 (不修改宿主机 Go 环境)..."
-  local build_root go_ver caddy_ver
+  local build_root go_ver caddy_ver use_sys_go=0
   build_root="$(mktemp -d /var/tmp/naive-uot-build.XXXXXX)"
   mkdir -p "$build_root/tmp" "$build_root/go" "$build_root/gopath" "$build_root/gocache"
 
-  go_ver="$(curl -fsSL https://go.dev/VERSION?m=text | head -n1)"
-  curl -fsSL "https://go.dev/dl/${go_ver}.linux-${ARCH}.tar.gz" | tar -C "$build_root" -xz
+  if command -v apk >/dev/null 2>&1; then
+    # Alpine (musl) 不直接兼容官方 glibc Go tarball，使用原生 apk go 工具链
+    command -v go >/dev/null 2>&1 || apk add --no-cache go
+    use_sys_go=1
+  else
+    go_ver="$(curl -fsSL https://go.dev/VERSION?m=text | head -n1)"
+    curl -fsSL "https://go.dev/dl/${go_ver}.linux-${ARCH}.tar.gz" | tar -C "$build_root" -xz
+  fi
 
   git clone --depth 1 -b "$src_ref" "https://github.com/${GH_REPO}.git" "$build_root/forwardproxy"
   caddy_ver="$(tr -d '[:space:]' < "$build_root/forwardproxy/CADDY_VERSION")"
@@ -509,12 +608,16 @@ build_from_source_to() {
     "$build_root/forwardproxy/caddy-read-idle-timeout.patch"
 
   (
-    export GOROOT="$build_root/go"
     export GOPATH="$build_root/gopath"
     export GOMODCACHE="$build_root/gopath/pkg/mod"
     export GOCACHE="$build_root/gocache"
     export TMPDIR="$build_root/tmp"
-    export PATH="$GOROOT/bin:$GOPATH/bin:$PATH"
+    if [[ "$use_sys_go" -eq 1 ]]; then
+      export PATH="$GOPATH/bin:$PATH"
+    else
+      export GOROOT="$build_root/go"
+      export PATH="$GOROOT/bin:$GOPATH/bin:$PATH"
+    fi
 
     go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
     CGO_ENABLED=0 "$GOPATH/bin/xcaddy" build "$caddy_ver" \
@@ -557,9 +660,10 @@ install_caddy_binary() {
   local staged_bin
   staged_bin="$(mktemp /var/tmp/caddy-staged.XXXXXX)"
   fetch_or_build_caddy "$staged_bin"
-  id -u caddy &>/dev/null || useradd --system --home /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
+  ensure_caddy_user
   install -o root -g caddy -m 0750 "$staged_bin" /usr/local/bin/caddy
   rm -f "$staged_bin"
+  grant_bind_cap /usr/local/bin/caddy
 }
 
 # ------------------------------------------------------------------------------
@@ -624,7 +728,7 @@ EOF
     printf '\n%b节点二维码 (Shadowrocket 等客户端可扫码导入):%b\n' "$C_BOLD" "$C_RESET"
     qrencode -t ANSIUTF8 -m 2 "$uri"
   else
-    printf '\n%b提示: 安装 qrencode 后可在终端直接显示二维码 (apt/dnf install qrencode)。%b\n' "$C_DIM" "$C_RESET"
+    printf '\n%b提示: 安装 qrencode 后可在终端直接显示二维码 (apt/dnf install qrencode 或 apk add libqrencode-tools)。%b\n' "$C_DIM" "$C_RESET"
   fi
 }
 
@@ -760,6 +864,8 @@ EOF
   chown root:caddy "$CADDYFILE"
   chmod 0640 "$CADDYFILE"
   /usr/local/bin/caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null
+  # validate 以 root 运行时可能会按配置创建 error.log，需修正属主避免 caddy 用户无权写入
+  chown -R caddy:caddy /var/lib/caddy /var/log/caddy
   save_config
 
   if [[ -d /etc/ssh/sshd_config.d ]] && [[ ! -f /etc/ssh/sshd_config.d/99-naive-keepalive.conf ]]; then
@@ -769,14 +875,15 @@ ClientAliveCountMax 6
 TCPKeepAlive yes
 SSHEOF
     if sshd -t 2>/dev/null; then
-      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      reload_sshd
     else
       rm -f /etc/ssh/sshd_config.d/99-naive-keepalive.conf
     fi
   fi
 
-  info "[4/5] 注册并启动加固版 systemd 服务..."
-  cat >/etc/systemd/system/caddy.service <<'EOF'
+  info "[4/5] 注册并启动加固版 ${INIT_SYS} 服务..."
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    cat >/etc/systemd/system/caddy.service <<'EOF'
 [Unit]
 Description=Caddy with NaiveProxy + SagerNet UoT (v1/v2)
 After=network.target network-online.target
@@ -803,10 +910,52 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 EOF
+    systemctl daemon-reload
+    systemctl enable --now caddy
+    systemctl restart caddy
+  else
+    cat >/etc/init.d/caddy <<'EOF'
+#!/sbin/openrc-run
+description="Caddy with NaiveProxy + SagerNet UoT (v1/v2)"
 
-  systemctl daemon-reload
-  systemctl enable --now caddy
-  systemctl restart caddy
+supervisor="supervise-daemon"
+command="/usr/local/bin/caddy"
+command_args="run --environ --config /etc/caddy/Caddyfile"
+command_user="caddy:caddy"
+supervise_daemon_args="-e HOME=/var/lib/caddy"
+directory="/var/lib/caddy"
+pidfile="/run/caddy.pid"
+output_log="/var/log/caddy/service.log"
+error_log="/var/log/caddy/service.log"
+respawn_delay=5
+respawn_max=0
+extra_started_commands="reload"
+
+export HOME="/var/lib/caddy"
+
+depend() {
+  need net
+  after firewall
+}
+
+start_pre() {
+  checkpath --directory --owner "caddy:caddy" --mode 0700 "/var/lib/caddy"
+  checkpath --directory --owner "caddy:caddy" --mode 0750 "/var/log/caddy"
+  checkpath --file --owner "caddy:caddy" --mode 0640 "$output_log"
+  checkpath --file --owner "caddy:caddy" --mode 0640 "/var/log/caddy/error.log"
+  ulimit -n 1048576 2>/dev/null || true
+}
+
+reload() {
+  ebegin "Reloading Caddy"
+  /usr/local/bin/caddy reload --config /etc/caddy/Caddyfile --force
+  eend $?
+}
+EOF
+    chmod 0755 /etc/init.d/caddy
+    rc-update add caddy default
+    rc-service caddy restart
+  fi
 
   info "[5/5] 生成客户端接入凭证 (${CRED_FILE})..."
   export_client_config
@@ -835,15 +984,18 @@ do_update() {
   if [[ -f /usr/local/bin/caddy ]]; then
     cp -af /usr/local/bin/caddy "$backup_bin"
   fi
-  id -u caddy &>/dev/null || useradd --system --home /var/lib/caddy --create-home --shell /usr/sbin/nologin caddy
+  ensure_caddy_user
   install -o root -g caddy -m 0750 "$staged_bin" /usr/local/bin/caddy
   rm -f "$staged_bin"
+  grant_bind_cap /usr/local/bin/caddy
+  [[ -d /var/log/caddy ]] && chown -R caddy:caddy /var/log/caddy
 
-  if ! systemctl restart caddy; then
+  if ! svc_restart; then
     warn "重启失败，正在自动回滚旧版 Caddy 二进制..."
     if [[ -f "$backup_bin" ]]; then
       mv -f "$backup_bin" /usr/local/bin/caddy
-      systemctl restart caddy || true
+      grant_bind_cap /usr/local/bin/caddy || true
+      svc_restart || true
     fi
     error "升级失败并已回滚。"
     return 1
@@ -854,7 +1006,15 @@ do_update() {
 }
 
 do_logs() {
-  systemctl status caddy --no-pager -l || true
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    systemctl status caddy --no-pager -l || true
+  else
+    rc-service caddy status || true
+    if [[ -f /var/log/caddy/service.log ]]; then
+      printf '\n%b--- 最近 /var/log/caddy/service.log ---%b\n' "$C_CYAN" "$C_RESET"
+      tail -n 15 /var/log/caddy/service.log 2>/dev/null || true
+    fi
+  fi
   printf '\n%b--- 最近 /var/log/caddy/error.log ---%b\n' "$C_CYAN" "$C_RESET"
   tail -n 30 /var/log/caddy/error.log 2>/dev/null || echo "暂无错误日志"
 }
@@ -875,9 +1035,16 @@ run_diag_script() {
 }
 
 do_uninstall() {
-  systemctl disable --now caddy 2>/dev/null || true
-  rm -f /etc/systemd/system/caddy.service /usr/local/bin/caddy /usr/local/bin/caddy.bak /etc/sysctl.d/99-naive-uot.conf
-  systemctl daemon-reload
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    systemctl disable --now caddy 2>/dev/null || true
+    rm -f /etc/systemd/system/caddy.service
+    systemctl daemon-reload
+  else
+    rc-service caddy stop 2>/dev/null || true
+    rc-update del caddy default 2>/dev/null || true
+    rm -f /etc/init.d/caddy
+  fi
+  rm -f /usr/local/bin/caddy /usr/local/bin/caddy.bak /etc/sysctl.d/99-naive-uot.conf
   if has_controlling_tty && [[ "$INTERACTIVE" -eq 1 ]]; then
     local ans
     ans="$(read_tty "是否同时删除配置与证书目录 (/etc/caddy 与 /var/lib/caddy)? [y/N]: " "n")"

@@ -308,7 +308,7 @@ func (s *uotServerConn) resolveAndCheckTarget(target uotTarget, isConnect bool) 
 	}
 	if target.fqdn == "" {
 		udpAddr := &net.UDPAddr{IP: canonicalIP(target.ip), Port: int(target.port)}
-		if err := s.handler.checkUDPTargetForHost("", udpAddr); err != nil {
+		if err := s.handler.checkUDPTarget(udpAddr); err != nil {
 			return nil, err
 		}
 		return udpAddr, nil

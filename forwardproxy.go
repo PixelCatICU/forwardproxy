@@ -770,10 +770,10 @@ func serveHiddenPage(w http.ResponseWriter, authErr error) error {
 	if authErr != nil {
 		w.Header().Set("Proxy-Authenticate", "Basic realm=\"Caddy Secure Web Proxy\"")
 		w.WriteHeader(http.StatusProxyAuthRequired)
-		_, _ = w.Write([]byte(fmt.Sprintf(hiddenPage, AuthFail)))
+		_, _ = fmt.Fprintf(w, hiddenPage, AuthFail)
 		return authErr
 	}
-	_, _ = w.Write([]byte(fmt.Sprintf(hiddenPage, AuthOk)))
+	_, _ = fmt.Fprintf(w, hiddenPage, AuthOk)
 	return nil
 }
 

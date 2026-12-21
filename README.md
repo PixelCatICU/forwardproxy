@@ -7,7 +7,7 @@
 | 模块 | 说明 |
 | :--- | :--- |
 | **NaïveProxy 伪装与防探测** | 同步上游 `klzgrad/forwardproxy@naive`，支持 HTTP/2 与 HTTP/3 CONNECT 隧道、首 8 帧长度填充（Padding）与 `probe_resistance` 反主动探测 |
-| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配配套 OpenWrt [`openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot) / ImmortalWrt `sing-box` / Shadowrocket / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1 兜底），并在双栈套接字下自动还原原生 4 字节 IPv4 回包源地址 |
+| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配配套 OpenWrt [`openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot)、全平台客户端 [`naive-uot-client`](https://github.com/PixelCatICU/naive-uot-client) / ImmortalWrt `sing-box` / Shadowrocket / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1 兜底），并在双栈套接字下自动还原原生 4 字节 IPv4 回包源地址 |
 | **UDP IP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 IP/CIDR `acl` 与 `ports` 规则逐包校验 UoT 目标，默认静默丢弃打向 `127.0.0.0/8`、RFC1918、`169.254.0.0/16`（云元数据）、`100.64.0.0/10`、`fc00::/7`、组播及受限广播的探测包，既防 SSRF 又不断开多路复用隧道（注：域名级 `acl` 仅作用于 TCP，UDP 请使用 IP/CIDR 规则） |
 | **句柄零泄漏与干净日志** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新、实现 `CloseWrite()` 并将关闭管道信号映射为 `io.EOF`，连接结束时立即释放底层 UDP 套接字且不污染 `error.log` |
 | **上游双补丁开箱即用** | 构建流程自动为指定 `CADDY_VERSION` 打入 `caddy-sing-quic-bbrv1.patch`（QUIC BBRv1）与 `caddy-read-idle-timeout.patch`（长连接读空闲覆盖） |
@@ -63,7 +63,13 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 2. 打开 LuCI → **服务 → NaiveProxy UoT** → **自动更新** 一键安装 `naive` 内核与黑白名单；
 3. 在 **节点管理** 页点击 **一键导入**，直接粘贴本脚本 `--export-config` 导出的 `naive+https://...` 链接或 JSON 即可启用。
 
-### 2. ImmortalWrt / `sing-box` (1.12+，推荐 UoT v2)
+### 2. Android / macOS / Windows / Linux 全平台客户端（[`PixelCatICU/naive-uot-client`](https://github.com/PixelCatICU/naive-uot-client)，推荐）
+**零 `sing-box`、零 WebView、极致省内存**：采用全 4 端统一的 **Slint 原生 UI + 共享纯 Rust 核心**（桌面端托盘常驻仅 ~8–15 MB 内存），内嵌官方全平台 `klzgrad/naiveproxy` 二进制并每周自动追新，原生支持 UoT v2/v1、系统代理与可选 TUN 双模式、Android 免 Root `VpnService` + 快捷磁贴 + 分应用代理、6 大分流模式、8 套黑白名单热更新、二维码扫码导入与跨端 JSON 备份迁移：
+
+1. 前往 [`PixelCatICU/naive-uot-client/releases`](https://github.com/PixelCatICU/naive-uot-client/releases) 下载对应平台安装包（macOS `.dmg` / Windows `.zip` / Linux `.tar.gz` / Android `.apk`）；
+2. 在 **节点管理** 页粘贴本脚本导出的 `naive+https://...` 链接（Android 可直接扫描终端二维码）即可一键开启。
+
+### 3. ImmortalWrt / `sing-box` (1.12+，推荐 UoT v2)
 需使用带 `with_naive_outbound` 构建标签的 `sing-box` 核心。跨境晚高峰若运营商对 UDP 443 限速或丢包，建议保持 `"quic": false` 走 TCP HTTP/2 承载 UoT：
 
 ```json
@@ -86,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 }
 ```
 
-### 3. iOS Shadowrocket（推荐 UoT v2，兼容 v1）
+### 4. iOS Shadowrocket（推荐 UoT v2，兼容 v1）
 导入脚本导出的 `naive+https://` 链接或扫描终端二维码：
 
 ```text
@@ -95,7 +101,7 @@ naive+https://YOUR_USER:YOUR_PASSWORD@proxy.example.com:443?padding=1#Naive-UoT
 
 进入节点编辑页 -> **UDP Over TCP**，选择 **`2`（`sp.v2.udp-over-tcp.arpa`）** 即可（选 `1` `sp.udp-over-tcp.arpa` 亦完全兼容）。
 
-### 4. NekoBox / Exclave
+### 5. NekoBox / Exclave
 直接导入上述 `naive+https://...?padding=1` 链接即可使用。
 
 ## 手动从源码编译
@@ -172,6 +178,7 @@ rm -rf "$WORK_DIR"
 ## Upstream & Related
 
 - 配套 OpenWrt 纯 Rust LuCI 客户端：[`PixelCatICU/openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot)
+- 配套 Android / macOS / Windows / Linux 全平台客户端：[`PixelCatICU/naive-uot-client`](https://github.com/PixelCatICU/naive-uot-client)
 - Upstream NaïveProxy fork: [`klzgrad/forwardproxy@naive`](https://github.com/klzgrad/forwardproxy/tree/naive) & [`klzgrad/naiveproxy`](https://github.com/klzgrad/naiveproxy)
 - Upstream Caddy plugin: [`caddyserver/forwardproxy`](https://github.com/caddyserver/forwardproxy)
 - UoT wire protocol package: [`sagernet/sing/common/uot`](https://github.com/SagerNet/sing/tree/main/common/uot)

@@ -696,7 +696,14 @@ export_client_config() {
 伪装站 (Mask)  : ${MASK_SITE}
 HTTP/3         : $([[ "$NO_H3" == "1" ]] && echo "已禁用 (释放 UDP ${PORT})" || echo "已开启")
 
-1. Shadowrocket / NekoBox / Exclave 节点链接:
+0. 配套官方客户端 (零 sing-box，纯 Rust 核心，原生 UoT v2/v1):
+   - OpenWrt / ImmortalWrt 路由器插件 (现代 LuCI 界面、总开关、TUN/TProxy、6 大分流、黑白名单/内核自动追新):
+     https://github.com/PixelCatICU/openwrt-naive-uot
+   - Android / macOS / Windows / Linux 全平台客户端 (Slint 原生零 WebView、极致省内存、系统托盘/TUN、扫码与分应用):
+     https://github.com/PixelCatICU/naive-uot-client
+   * 以上客户端均支持直接粘贴下方 naive+https:// 链接或 JSON；Android 端可直接扫描下方终端二维码导入。
+
+1. 全平台客户端 / OpenWrt / Shadowrocket / NekoBox / Exclave 节点链接:
    ${uri}
    * Shadowrocket 节点编辑页 -> UDP Over TCP 推荐选 2 (sp.v2.udp-over-tcp.arpa)
 

@@ -1,45 +1,64 @@
-name: Build
+name: Build (Upstream Naive)
+
+# Scoped to upstream `naive` branch & manual dispatch only so it never collides
+# with `release-uot.yml` on `naive-uot` releases.
 on:
   push:
     branches: [naive]
-    paths-ignore: [README.md]
-  release:
-    types: [published]
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 defaults:
   run:
     shell: bash
+
 jobs:
   build_caddy_with_naive:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       BUNDLE: caddy-forwardproxy-naive
+      XCADDY_VERSION: v0.4.7
     steps:
       - uses: actions/checkout@v4
-      - run: printf 'CADDY_VERSION=%s\n' "$(<CADDY_VERSION)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
-        with:
-          repository: caddyserver/caddy
-          ref: ${{ env.CADDY_VERSION }}
-          path: .caddy-bbr
-      - run: git -C .caddy-bbr apply "$GITHUB_WORKSPACE/caddy-sing-quic-bbrv1.patch" "$GITHUB_WORKSPACE/caddy-read-idle-timeout.patch"
+
+      - name: Read CADDY_VERSION
+        run: printf 'CADDY_VERSION=%s\n' "$(tr -d '[:space:]' < CADDY_VERSION)" >> "$GITHUB_ENV"
+
+      - name: Clone & patch Caddy
+        run: |
+          CADDY_DIR="${RUNNER_TEMP}/caddy-bbr"
+          git clone --depth 1 -b "${CADDY_VERSION}" https://github.com/caddyserver/caddy.git "${CADDY_DIR}"
+          git -C "${CADDY_DIR}" apply \
+            "${GITHUB_WORKSPACE}/caddy-sing-quic-bbrv1.patch" \
+            "${GITHUB_WORKSPACE}/caddy-read-idle-timeout.patch"
+          printf 'CADDY_DIR=%s\n' "${CADDY_DIR}" >> "$GITHUB_ENV"
+
       - uses: actions/setup-go@v5
         with:
-          go-version: ^1.26.x
-      - run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
-      - run: ~/go/bin/xcaddy build "$CADDY_VERSION" --replace "github.com/caddyserver/caddy/v2=$GITHUB_WORKSPACE/.caddy-bbr" --with "github.com/caddyserver/forwardproxy=$GITHUB_WORKSPACE"
+          go-version-file: ${{ env.CADDY_DIR }}/go.mod
+          check-latest: true
+
+      - name: Build Caddy with pinned xcaddy
+        run: |
+          go install "github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}"
+          CGO_ENABLED=0 "$(go env GOPATH)/bin/xcaddy" build "${CADDY_VERSION}" \
+            --output ./caddy \
+            --replace "github.com/caddyserver/caddy/v2=${CADDY_DIR}" \
+            --with "github.com/caddyserver/forwardproxy=${GITHUB_WORKSPACE}"
+
       - name: Pack naiveproxy assets
         run: |
-          mkdir ${{ env.BUNDLE }}
-          cp caddy LICENSE README.md ${{ env.BUNDLE }}
-          tar cJf ${{ env.BUNDLE }}.tar.xz ${{ env.BUNDLE }}
-          openssl sha256 ./caddy >sha256sum.txt
-          echo "SHA256SUM=$(cut -d' ' -f2 sha256sum.txt)" >>$GITHUB_ENV
+          mkdir -p "${BUNDLE}"
+          cp caddy LICENSE README.md "${BUNDLE}/"
+          tar cJf "${BUNDLE}.tar.xz" "${BUNDLE}"
+          sha256sum caddy "${BUNDLE}.tar.xz" > sha256sum.txt
+
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.BUNDLE }}.tar.xz caddy executable sha256 ${{ env.SHA256SUM }}
-          path: sha256sum.txt
-      - name: Upload caddy assets
-        if: ${{ github.event_name == 'release' }}
-        run: gh release upload "${GITHUB_REF##*/}"  ${{ env.BUNDLE }}.tar.xz --clobber
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          name: ${{ env.BUNDLE }}
+          path: |
+            ${{ env.BUNDLE }}.tar.xz
+            sha256sum.txt

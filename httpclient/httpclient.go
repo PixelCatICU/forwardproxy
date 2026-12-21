@@ -115,15 +115,15 @@ func (c *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 		Host:   address,
 	}).WithContext(ctx)
 	for k, v := range c.DefaultHeader {
-		req.Header[k] = v
+		req.Header[k] = append([]string(nil), v...)
 	}
 	if ctxHeader, ctxHasHeader := ctx.Value(ContextKeyHeader{}).(http.Header); ctxHasHeader {
 		for k, v := range ctxHeader {
-			req.Header[k] = v
+			req.Header[k] = append([]string(nil), v...)
 		}
 	}
 
-	connectHttp2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn) (net.Conn, error) {
+	connectHttp2 := func(rawConn net.Conn, h2clientConn *http2.ClientConn, shared bool) (net.Conn, error) {
 		req.Proto = "HTTP/2.0"
 		req.ProtoMajor = 2
 		req.ProtoMinor = 0
@@ -132,12 +132,28 @@ func (c *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 
 		resp, err := h2clientConn.RoundTrip(req)
 		if err != nil {
-			err = rawConn.Close()
+			_ = pw.Close()
+			if !shared {
+				_ = rawConn.Close()
+			} else if !h2clientConn.CanTakeNewRequest() {
+				c.cacheH2Mu.Lock()
+				if c.cachedH2ClientConn == h2clientConn {
+					c.cachedH2ClientConn = nil
+					c.cachedH2RawConn = nil
+				}
+				c.cacheH2Mu.Unlock()
+			}
 			return nil, err
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			_ = rawConn.Close()
+			_ = pw.Close()
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if !shared {
+				_ = rawConn.Close()
+			}
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
 		}
 		return NewHttp2Conn(rawConn, pw, resp.Body), nil
@@ -150,41 +166,54 @@ func (c *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 
 		err := req.Write(rawConn)
 		if err != nil {
-			err = rawConn.Close()
+			_ = rawConn.Close()
 			return nil, err
 		}
 
-		resp, err := http.ReadResponse(bufio.NewReader(rawConn), req)
+		br := bufio.NewReader(rawConn)
+		resp, err := http.ReadResponse(br, req)
 		if err != nil {
-			err = rawConn.Close()
+			_ = rawConn.Close()
 			return nil, err
 		}
 
 		if resp.StatusCode != http.StatusOK {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			_ = rawConn.Close()
 			return nil, errors.New("Proxy responded with non 200 code: " + resp.Status)
+		}
+		if br.Buffered() > 0 {
+			return &bufferedConn{Conn: rawConn, r: br}, nil
 		}
 		return rawConn, nil
 	}
 
 	if c.EnableH2ConnReuse {
 		c.cacheH2Mu.Lock()
-		unlocked := false
+		var rc net.Conn
+		var cc *http2.ClientConn
 		if c.cachedH2ClientConn != nil && c.cachedH2RawConn != nil {
 			if c.cachedH2ClientConn.CanTakeNewRequest() {
-				rc := c.cachedH2RawConn
-				cc := c.cachedH2ClientConn
-				c.cacheH2Mu.Unlock()
-				unlocked = true
-				proxyConn, err := connectHttp2(rc, cc)
-				if err == nil {
-					return proxyConn, err
-				}
-				// else: carry on and try again
+				rc = c.cachedH2RawConn
+				cc = c.cachedH2ClientConn
+			} else {
+				c.cachedH2ClientConn = nil
+				c.cachedH2RawConn = nil
 			}
 		}
-		if !unlocked {
-			c.cacheH2Mu.Unlock()
+		c.cacheH2Mu.Unlock()
+		if cc != nil && rc != nil {
+			proxyConn, err := connectHttp2(rc, cc, true)
+			if err == nil {
+				return proxyConn, nil
+			}
+			// If the cached HTTP/2 connection is still healthy (e.g. remote rejected with 403/407),
+			// do not silently dial a brand-new connection only to get the same rejection.
+			if cc.CanTakeNewRequest() {
+				return nil, err
+			}
 		}
 	}
 
@@ -209,14 +238,15 @@ func (c *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 				ServerName: c.ProxyURL.Hostname(),
 				MinVersion: tls.VersionTLS12,
 			}
-			tlsConn, err := tls.Dial(network, c.ProxyURL.Host, &tlsConf)
+			tlsDialer := &tls.Dialer{
+				NetDialer: &c.Dialer,
+				Config:    &tlsConf,
+			}
+			dialedConn, err := tlsDialer.DialContext(ctx, network, c.ProxyURL.Host)
 			if err != nil {
 				return nil, err
 			}
-			err = tlsConn.Handshake()
-			if err != nil {
-				return nil, err
-			}
+			tlsConn := dialedConn.(*tls.Conn)
 			negotiatedProtocol = tlsConn.ConnectionState().NegotiatedProtocol
 			rawConn = tlsConn
 		}
@@ -233,27 +263,38 @@ func (c *HTTPConnectDialer) DialContext(ctx context.Context, network, address st
 		t := http2.Transport{}
 		h2clientConn, err := t.NewClientConn(rawConn)
 		if err != nil {
-			err = rawConn.Close()
+			_ = rawConn.Close()
 			return nil, err
 		}
 
-		proxyConn, err := connectHttp2(rawConn, h2clientConn)
+		proxyConn, err := connectHttp2(rawConn, h2clientConn, false)
 		if err != nil {
-			err = rawConn.Close()
+			_ = rawConn.Close()
 			return nil, err
 		}
 		if c.EnableH2ConnReuse {
 			c.cacheH2Mu.Lock()
-			c.cachedH2ClientConn = h2clientConn
-			c.cachedH2RawConn = rawConn
+			if c.cachedH2ClientConn == nil || !c.cachedH2ClientConn.CanTakeNewRequest() {
+				c.cachedH2ClientConn = h2clientConn
+				c.cachedH2RawConn = rawConn
+			}
 			c.cacheH2Mu.Unlock()
 		}
-		return proxyConn, err
+		return proxyConn, nil
 	default:
 		_ = rawConn.Close()
 		return nil, errors.New("negotiated unsupported application layer protocol: " +
 			negotiatedProtocol)
 	}
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
 }
 
 func NewHttp2Conn(c net.Conn, pipedReqBody *io.PipeWriter, respBody io.ReadCloser) net.Conn {

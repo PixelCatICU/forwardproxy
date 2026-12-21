@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
@@ -97,16 +98,28 @@ type Handler struct {
 	// Ports to be allowed to connect to (if non-empty).
 	AllowedPorts []int `json:"allowed_ports,omitempty"`
 
+	// If true, SagerNet UDP-over-TCP (UoT v1/v2) CONNECT magic hosts are disabled.
+	DisableUoT bool `json:"disable_uot,omitempty"`
+
+	// Idle timeout for UoT UDP sockets. Defaults to 2m when zero or unset.
+	UoTIdleTimeout caddy.Duration `json:"uot_idle_timeout,omitempty"`
+
 	httpTransport *http.Transport
 
 	// overridden dialContext allows us to redirect requests to upstream proxy
 	dialContext func(ctx context.Context, network, address string) (net.Conn, error)
 	upstream    *url.URL // address of upstream proxy
 
-	aclRules []aclRule
+	aclRules  []aclRule
+	authCreds []authCredential
 
 	// TODO: temporary/deprecated - we should try to reuse existing authentication modules instead!
 	AuthCredentials [][]byte `json:"auth_credentials,omitempty"` // slice with base64-encoded credentials
+}
+
+type authCredential struct {
+	hash     [sha256.Size]byte
+	username string
 }
 
 // CaddyModule returns the Caddy module information.
@@ -153,14 +166,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 			h.aclRules = append(h.aclRules, ar)
 		}
 	}
-	for _, ipDeny := range []string{
-		"10.0.0.0/8",
-		"127.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"::1/128",
-		"fe80::/10",
-	} {
+	for _, ipDeny := range defaultDenyCIDRStrings {
 		ar, err := newACLRule(ipDeny, false)
 		if err != nil {
 			return err
@@ -169,12 +175,33 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 	h.aclRules = append(h.aclRules, &aclAllRule{allow: true})
 
+	if len(h.AuthCredentials) > 0 {
+		h.authCreds = make([]authCredential, 0, len(h.AuthCredentials))
+		for _, creds := range h.AuthCredentials {
+			decoded, err := base64.StdEncoding.DecodeString(string(creds))
+			if err != nil {
+				return fmt.Errorf("invalid base64 in auth_credentials: %w", err)
+			}
+			idx := bytes.IndexByte(decoded, ':')
+			if idx <= 0 {
+				return errors.New("invalid auth_credentials entry: expected non-empty username before ':'")
+			}
+			h.authCreds = append(h.authCreds, authCredential{
+				hash:     sha256.Sum256(creds),
+				username: string(decoded[:idx]),
+			})
+		}
+	}
+
 	if h.ProbeResistance != nil {
-		if h.AuthCredentials == nil {
+		if len(h.AuthCredentials) == 0 {
 			return fmt.Errorf("probe resistance requires authentication")
 		}
 		if len(h.ProbeResistance.Domain) > 0 {
 			h.logger.Info("Secret domain used to connect to proxy: " + h.ProbeResistance.Domain)
+		}
+		if h.PACPath == "/proxy.pac" {
+			h.logger.Warn("serve_pac with default /proxy.pac alongside probe_resistance may disclose the proxy; use an unguessable path or disable serve_pac")
 		}
 	}
 
@@ -199,44 +226,43 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 			return errors.New("insecure schemes are only allowed to localhost upstreams")
 		}
 
-		registerHTTPDialer := func(u *url.URL, _ proxy.Dialer) (proxy.Dialer, error) {
-			// CONNECT request is proxied as-is, so we don't care about target url, but it could be
-			// useful in future to implement policies of choosing between multiple upstream servers.
-			// Given dialer is not used, since it's the same dialer provided by us.
+		if h.upstream.Scheme == "http" || h.upstream.Scheme == "https" {
 			d, err := httpclient.NewHTTPConnectDialer(h.upstream.String())
 			if err != nil {
-				return nil, err
+				return errors.New("failed to create proxy to upstream: " + err.Error())
 			}
 			d.Dialer = *dialer
 			if isLocalhost(h.upstream.Hostname()) && h.upstream.Scheme == "https" {
 				// disabling verification helps with testing the package and setups
-				// either way, it's impossible to have a legit TLS certificate for "127.0.0.1" - TODO: not true anymore
 				h.logger.Info("Localhost upstream detected, disabling verification of TLS certificate")
 				d.DialTLS = func(network string, address string) (net.Conn, string, error) {
-					conn, err := tls.Dial(network, address, &tls.Config{InsecureSkipVerify: true}) // #nosec G402
+					tlsDialer := &tls.Dialer{
+						NetDialer: dialer,
+						Config:    &tls.Config{InsecureSkipVerify: true}, // #nosec G402
+					}
+					rawConn, err := tlsDialer.Dial(network, address)
 					if err != nil {
 						return nil, "", err
 					}
-					return conn, conn.ConnectionState().NegotiatedProtocol, nil
+					tlsConn := rawConn.(*tls.Conn)
+					return tlsConn, tlsConn.ConnectionState().NegotiatedProtocol, nil
 				}
 			}
-			return d, nil
-		}
-		proxy.RegisterDialerType("https", registerHTTPDialer)
-		proxy.RegisterDialerType("http", registerHTTPDialer)
-
-		upstreamDialer, err := proxy.FromURL(h.upstream, dialer)
-		if err != nil {
-			return errors.New("failed to create proxy to upstream: " + err.Error())
-		}
-
-		if ctxDialer, ok := upstreamDialer.(dialContexter); ok {
-			// upstreamDialer has DialContext - use it
-			h.dialContext = ctxDialer.DialContext
+			h.dialContext = d.DialContext
 		} else {
-			// upstreamDialer does not have DialContext - ignore the context :(
-			h.dialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
-				return upstreamDialer.Dial(network, address)
+			upstreamDialer, err := proxy.FromURL(h.upstream, dialer)
+			if err != nil {
+				return errors.New("failed to create proxy to upstream: " + err.Error())
+			}
+
+			if ctxDialer, ok := upstreamDialer.(dialContexter); ok {
+				// upstreamDialer has DialContext - use it
+				h.dialContext = ctxDialer.DialContext
+			} else {
+				// upstreamDialer does not have DialContext - ignore the context :(
+				h.dialContext = func(ctx context.Context, network string, address string) (net.Conn, error) {
+					return upstreamDialer.Dial(network, address)
+				}
 			}
 		}
 	}
@@ -255,7 +281,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if h.AuthCredentials != nil {
 		authErr = h.checkCredentials(r)
 	}
-	if h.ProbeResistance != nil && len(h.ProbeResistance.Domain) > 0 && reqHost == h.ProbeResistance.Domain {
+	if h.ProbeResistance != nil && len(h.ProbeResistance.Domain) > 0 && strings.EqualFold(reqHost, h.ProbeResistance.Domain) {
 		return serveHiddenPage(w, authErr)
 	}
 	if h.Hosts.Match(r) && (r.Method != http.MethodConnect || authErr != nil) {
@@ -281,7 +307,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			fmt.Errorf("unsupported HTTP major version: %d", r.ProtoMajor))
 	}
 
-	ctx := context.Background()
+	ctx := r.Context()
 	if !h.HideIP {
 		ctxHeader := make(http.Header)
 		for k, v := range r.Header {
@@ -332,7 +358,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 		var targetConn net.Conn
 		if uotVer, isUoT := isUoTHost(hostPort); isUoT {
-			targetConn, err = h.dialUoT(ctx, uotVer, 2*time.Minute)
+			targetConn, err = h.dialUoT(ctx, uotVer, h.uotIdleTimeout())
 		} else {
 			targetConn, err = h.dialContextCheckACL(ctx, "tcp", hostPort)
 		}
@@ -421,22 +447,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 			r.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(creds)))
 		}
 		if r.URL.Port() == "" {
-			r.URL.Host = net.JoinHostPort(r.URL.Host, "80")
+			r.URL.Host = net.JoinHostPort(r.URL.Hostname(), "80")
 		}
-		upsConn, err := h.dialContext(ctx, "tcp", r.URL.Host)
-		if err != nil {
+		upsConn, dialErr := h.dialContext(ctx, "tcp", r.URL.Host)
+		if dialErr != nil || upsConn == nil {
+			if dialErr == nil {
+				dialErr = errors.New("upstream dialer returned nil connection")
+			}
 			return caddyhttp.Error(http.StatusBadGateway,
-				fmt.Errorf("failed to dial upstream: %v", err))
+				fmt.Errorf("failed to dial upstream: %v", dialErr))
 		}
-		err = r.Write(upsConn)
-		if err != nil {
+		if err = r.Write(upsConn); err != nil {
+			_ = upsConn.Close()
 			return caddyhttp.Error(http.StatusBadGateway,
 				fmt.Errorf("failed to write upstream request: %v", err))
 		}
 		response, err = http.ReadResponse(bufio.NewReader(upsConn), r)
 		if err != nil {
+			_ = upsConn.Close()
 			return caddyhttp.Error(http.StatusBadGateway,
 				fmt.Errorf("failed to read upstream response: %v", err))
+		}
+		response.Body = &connClosingReadCloser{
+			ReadCloser: response.Body,
+			conn:       upsConn,
 		}
 	}
 	if err := r.Body.Close(); err != nil {
@@ -458,6 +492,49 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	return forwardResponse(w, response)
 }
 
+func sanitizeAuthLogValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x20 && c <= 0x7e {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	return b.String()
+}
+
+func (h Handler) matchCredentials(provided []byte) (string, bool) {
+	providedHash := sha256.Sum256(provided)
+	var matchedUser string
+	var matched int
+	if len(h.authCreds) > 0 {
+		for _, cred := range h.authCreds {
+			eq := subtle.ConstantTimeCompare(cred.hash[:], providedHash[:])
+			if eq == 1 {
+				matchedUser = cred.username
+			}
+			matched |= eq
+		}
+		return matchedUser, matched == 1
+	}
+	for _, creds := range h.AuthCredentials {
+		credHash := sha256.Sum256(creds)
+		eq := subtle.ConstantTimeCompare(credHash[:], providedHash[:])
+		if eq == 1 {
+			if decoded, err := base64.StdEncoding.DecodeString(string(creds)); err == nil {
+				if idx := bytes.IndexByte(decoded, ':'); idx >= 0 {
+					matchedUser = string(decoded[:idx])
+				}
+			}
+		}
+		matched |= eq
+	}
+	return matchedUser, matched == 1
+}
+
 func (h Handler) checkCredentials(r *http.Request) error {
 	pa := strings.Split(r.Header.Get("Proxy-Authorization"), " ")
 	if len(pa) != 2 {
@@ -466,33 +543,36 @@ func (h Handler) checkCredentials(r *http.Request) error {
 	if strings.ToLower(pa[0]) != "basic" {
 		return errors.New("auth type is not supported")
 	}
-	for _, creds := range h.AuthCredentials {
-		if subtle.ConstantTimeCompare(creds, []byte(pa[1])) == 1 {
-			repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-			buf := make([]byte, base64.StdEncoding.DecodedLen(len(creds)))
-			_, _ = base64.StdEncoding.Decode(buf, creds) // should not err ever since we are decoding a known good input
-			cred := string(buf)
-			repl.Set("http.auth.user.id", cred[:strings.IndexByte(cred, ':')])
-			// Please do not consider this to be timing-attack-safe code. Simple equality is almost
-			// mindlessly substituted with constant time algo and there ARE known issues with this code,
-			// e.g. size of smallest credentials is guessable. TODO: protect from all the attacks! Hash?
-			return nil
+	repl, _ := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
+	if username, ok := h.matchCredentials([]byte(pa[1])); ok {
+		if repl != nil {
+			repl.Set("http.auth.user.id", username)
 		}
+		return nil
 	}
-	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
-	buf := make([]byte, base64.StdEncoding.DecodedLen(len([]byte(pa[1]))))
+	// Under probe resistance, avoid decoding untrusted credentials or polluting
+	// access-log auth placeholders on fallback requests to the decoy site.
+	if h.ProbeResistance != nil || repl == nil {
+		return errors.New("invalid credentials")
+	}
+	const maxLoggedCredLen = 1024
+	if len(pa[1]) > maxLoggedCredLen {
+		repl.Set("http.auth.user.id", "invalid::oversized")
+		return errors.New("invalid credentials")
+	}
+	buf := make([]byte, base64.StdEncoding.DecodedLen(len(pa[1])))
 	n, err := base64.StdEncoding.Decode(buf, []byte(pa[1]))
 	if err != nil {
-		repl.Set("http.auth.user.id", "invalidbase64:"+err.Error())
+		repl.Set("http.auth.user.id", "invalidbase64")
 		return err
 	}
 	if utf8.Valid(buf[:n]) {
 		cred := string(buf[:n])
 		i := strings.IndexByte(cred, ':')
 		if i >= 0 {
-			repl.Set("http.auth.user.id", "invalid:"+cred[:i])
+			repl.Set("http.auth.user.id", "invalid:"+sanitizeAuthLogValue(cred[:i]))
 		} else {
-			repl.Set("http.auth.user.id", "invalidformat:"+cred)
+			repl.Set("http.auth.user.id", "invalidformat:"+sanitizeAuthLogValue(cred))
 		}
 	} else {
 		repl.Set("http.auth.user.id", "invalid::")
@@ -542,20 +622,29 @@ func (h Handler) dialContextCheckACL(ctx context.Context, network, hostPort stri
 			fmt.Errorf("port %s is not allowed", port))
 	}
 
-match:
-	for _, rule := range h.aclRules {
-		if _, ok := rule.(*aclDomainRule); ok {
-			switch rule.tryMatch(nil, host) {
-			case aclDecisionDeny:
-				return nil, caddyhttp.Error(http.StatusForbidden, fmt.Errorf("disallowed host %s", host))
-			case aclDecisionAllow:
-				break match
-			}
+	if ip := net.ParseIP(host); ip != nil {
+		ip = canonicalIP(ip)
+		if !h.hostIsAllowed(host, ip) {
+			return nil, caddyhttp.Error(http.StatusForbidden, fmt.Errorf("no allowed IP addresses for %s", host))
 		}
+		conn, err = h.dialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err != nil {
+			return nil, caddyhttp.Error(http.StatusBadGateway, err)
+		}
+		return conn, nil
 	}
 
-	// in case IP was provided, net.LookupIP will simply return it
-	IPs, err := net.LookupIP(host)
+	if !h.domainPreCheck(host) {
+		return nil, caddyhttp.Error(http.StatusForbidden, fmt.Errorf("disallowed host %s", host))
+	}
+
+	dialTimeout := time.Duration(h.DialTimeout)
+	if dialTimeout <= 0 {
+		dialTimeout = 30 * time.Second
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	ipAddrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	cancel()
 	if err != nil {
 		// return nil, &proxyError{S: fmt.Sprintf("Lookup of %s failed: %v", host, err),
 		// Code: http.StatusBadGateway}
@@ -565,7 +654,8 @@ match:
 
 	// This is net.Dial's default behavior: if the host resolves to multiple IP addresses,
 	// Dial will try each IP address in order until one succeeds
-	for _, ip := range IPs {
+	for _, ipAddr := range ipAddrs {
+		ip := canonicalIP(ipAddr.IP)
 		if !h.hostIsAllowed(host, ip) {
 			continue
 		}
@@ -579,8 +669,59 @@ match:
 	return nil, caddyhttp.Error(http.StatusForbidden, fmt.Errorf("no allowed IP addresses for %s", host))
 }
 
-func (h Handler) hostIsAllowed(hostname string, ip net.IP) bool {
+// domainPreCheck returns false if host is already denied before performing a DNS lookup.
+func (h Handler) domainPreCheck(host string) bool {
+	hasPrecedingIPAllow := false
 	for _, rule := range h.aclRules {
+		switch r := rule.(type) {
+		case *aclDomainRule:
+			switch r.tryMatch(nil, host) {
+			case aclDecisionDeny:
+				return false
+			case aclDecisionAllow:
+				return true
+			}
+		case *aclIPRule:
+			if r.allow {
+				hasPrecedingIPAllow = true
+			}
+		case *aclAllRule:
+			if r.allow {
+				return true
+			}
+			return hasPrecedingIPAllow
+		}
+	}
+	return false
+}
+
+func (h Handler) hostIsAllowed(hostname string, ip net.IP) bool {
+	ip = canonicalIP(ip)
+	if ip == nil {
+		return false
+	}
+	for i, rule := range h.aclRules {
+		// Prevent the implicit trailing allow-all rule from permitting special-use / metadata IPs,
+		// while still honoring explicit operator allow rules placed earlier in aclRules.
+		if i == len(h.aclRules)-1 && isDefaultDeniedIP(ip) {
+			if allRule, ok := rule.(*aclAllRule); ok && allRule.allow {
+				return false
+			}
+		}
+		if domainRule, ok := rule.(*aclDomainRule); ok {
+			switch domainRule.tryMatch(ip, hostname) {
+			case aclDecisionDeny:
+				return false
+			case aclDecisionAllow:
+				// Do not let a domain-only allow rule bypass default private/loopback/IMDS
+				// protections if the domain resolves to a special-use IP; keep scanning so an
+				// explicit IP/CIDR allow rule can still permit it while default denies block it.
+				if !isDefaultDeniedIP(ip) {
+					return true
+				}
+			}
+			continue
+		}
 		switch rule.tryMatch(ip, hostname) {
 		case aclDecisionDeny:
 			return false
@@ -588,8 +729,6 @@ func (h Handler) hostIsAllowed(hostname string, ip net.IP) bool {
 			return true
 		}
 	}
-	// TODO: convert this to log entry
-	// fmt.Println("ERROR: no acl match for ", hostname, ip) // shouldn't happen
 	return false
 }
 
@@ -638,10 +777,9 @@ func serveHiddenPage(w http.ResponseWriter, authErr error) error {
 	return nil
 }
 
-// Hijacks the connection from ResponseWriter, writes the response and proxies data between targetConn
-// and hijacked connection.
+// Hijacks the connection from ResponseWriter and proxies data between targetConn
+// and hijacked connection. The 200 OK status was already written and flushed in ServeHTTP.
 func serveHijack(w http.ResponseWriter, targetConn net.Conn) error {
-	w.WriteHeader(http.StatusOK)
 	clientConn, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return caddyhttp.Error(http.StatusInternalServerError,
@@ -728,12 +866,14 @@ func flushingIoCopy(dst io.Writer, src io.Reader, buf []byte, paddingType int) (
 			}
 		} else if paddingType == RemovePadding && numPadding < NumFirstPaddings {
 			numPadding++
-			nr, er = io.ReadFull(src, buf[0:3])
-			if nr > 0 {
-				nr = int(buf[0])*256 + int(buf[1])
+			_, er = io.ReadFull(src, buf[0:3])
+			if er == nil {
+				payloadLen := int(buf[0])*256 + int(buf[1])
 				paddingSize := int(buf[2])
-				nr, er = io.ReadFull(src, buf[0:nr])
-				if nr > 0 {
+				if payloadLen > 0 {
+					nr, er = io.ReadFull(src, buf[0:payloadLen])
+				}
+				if er == nil && paddingSize > 0 {
 					var junk [256]byte
 					_, er = io.ReadFull(src, junk[0:paddingSize])
 				}
@@ -846,6 +986,20 @@ type ProbeResistance struct {
 	Domain string `json:"domain,omitempty"`
 }
 
+type connClosingReadCloser struct {
+	io.ReadCloser
+	conn net.Conn
+}
+
+func (c *connClosingReadCloser) Close() error {
+	bodyErr := c.ReadCloser.Close()
+	connErr := c.conn.Close()
+	if bodyErr != nil {
+		return bodyErr
+	}
+	return connErr
+}
+
 func readLinesFromFile(filename string) ([]string, error) {
 	cleanFilename := filepath.Clean(filename)
 	file, err := os.Open(cleanFilename)
@@ -857,7 +1011,11 @@ func readLinesFromFile(filename string) ([]string, error) {
 	var hostnames []string
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		hostnames = append(hostnames, scanner.Text())
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		hostnames = append(hostnames, line)
 	}
 
 	return hostnames, scanner.Err()

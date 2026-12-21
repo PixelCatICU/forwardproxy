@@ -2,13 +2,16 @@ version: 2
 updates:
   - package-ecosystem: "gomod"
     directory: "/"
+    target-branch: "naive-uot"
     schedule:
-      interval: "daily"
+      interval: "weekly"
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "naive-uot"
     schedule:
-      interval: "daily"
+      interval: "weekly"
   - package-ecosystem: "docker"
-    directory: "/"
+    directory: "/docker-build"
+    target-branch: "naive-uot"
     schedule:
-      interval: "daily"
+      interval: "weekly"

@@ -3,59 +3,79 @@ name: Lint
 on:
   push:
     branches:
-      - master
+      - naive-uot
       - main
+      - master
     paths-ignore:
       - "**.md"
   pull_request:
     branches:
-      - master
+      - naive-uot
       - main
+      - master
     paths-ignore:
       - "**.md"
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  # From https://github.com/golangci/golangci-lint-action
   golangci:
+    name: Go Lint
     permissions:
-      contents: read # for actions/checkout to fetch code
-      pull-requests: read # for golangci/golangci-lint-action to fetch pull requests
-    name: lint
-    strategy:
-      matrix:
-        os:
-          - linux
-          - windows
-
-        include:
-        - os: linux
-          OS_LABEL: ubuntu-latest
-
-        - os: windows
-          OS_LABEL: windows-latest
-    runs-on: ${{ matrix.OS_LABEL }}
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '~1.22.0'
-          check-latest: true
-          cache: false
 
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+      - name: Read CADDY_VERSION
+        run: printf 'CADDY_VERSION=%s\n' "$(tr -d '[:space:]' < CADDY_VERSION)" >> "$GITHUB_ENV"
+
+      - name: Clone & patch Caddy
+        run: |
+          CADDY_DIR="${RUNNER_TEMP}/caddy-bbr"
+          git clone --depth 1 -b "${CADDY_VERSION}" https://github.com/caddyserver/caddy.git "${CADDY_DIR}"
+          git -C "${CADDY_DIR}" apply \
+            "${GITHUB_WORKSPACE}/caddy-sing-quic-bbrv1.patch" \
+            "${GITHUB_WORKSPACE}/caddy-read-idle-timeout.patch"
+          printf 'CADDY_DIR=%s\n' "${CADDY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
-          version: v1.55.2
+          go-version-file: ${{ env.CADDY_DIR }}/go.mod
+          check-latest: true
+
+      - name: Configure isolated go.work
+        run: |
+          WORK_DIR="${RUNNER_TEMP}/gowork"
+          mkdir -p "${WORK_DIR}"
+          (cd "${WORK_DIR}" && go work init "${GITHUB_WORKSPACE}" "${CADDY_DIR}")
+          printf 'GOWORK=%s\n' "${WORK_DIR}/go.work" >> "$GITHUB_ENV"
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v10.0.0
+        with:
+          version: v2.16.0
+          verify: true
           args: --timeout 10m
 
-  # govulncheck:
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - name: govulncheck
-  #       uses: golang/govulncheck-action@v1
-  #       with:
-  #         go-version-input: '~1.22.0'
-  #         check-latest: true
+  shell-lint:
+    name: Shell & Script Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell syntax and critical shellcheck errors
+        run: |
+          bash -n scripts/install-naive-uot.sh
+          sh -n docker-build/gen_caddyfile_and_start.sh
+          bash -n docker-build/run.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S error scripts/install-naive-uot.sh docker-build/gen_caddyfile_and_start.sh docker-build/run.sh
+          fi

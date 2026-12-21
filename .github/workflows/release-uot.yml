@@ -7,14 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: "可选：指定归档版本 Tag（例如 v0.11.7-uot.3，留空则自动递增归档）"
+        description: "可选：指定归档版本 Tag（须匹配 vX.Y.Z-uot.N，留空则自动递增归档）"
         required: false
         default: ""
+      sync_upstream:
+        description: "是否同步上游 klzgrad/forwardproxy@naive 并创建审阅 PR（不自动强推发布）"
+        type: boolean
+        required: false
+        default: false
   schedule:
-    - cron: "0 19 * * 0" # 每周一 03:00 (UTC+8) 自动同步上游并构建
+    - cron: "0 19 * * 0" # 每周一 03:00 (UTC+8) 检查上游更新并创建审阅 PR
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-uot-${{ github.ref }}
@@ -24,98 +29,148 @@ defaults:
   run:
     shell: bash
 
+env:
+  XCADDY_VERSION: v0.4.7
+
 jobs:
-  sync_and_build:
+  sync_upstream:
+    name: Check Upstream & Open Sync PR
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sync_upstream == true) }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v4
         with:
           ref: naive-uot
           fetch-depth: 0
 
-      - name: Sync upstream klzgrad/forwardproxy@naive
-        if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+      - name: Sync upstream klzgrad/forwardproxy@naive into PR branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/klzgrad/forwardproxy.git || true
           git fetch upstream naive
-          if ! git merge-base --is-ancestor upstream/naive HEAD; then
-            echo "New upstream commits found, rebasing naive-uot onto upstream/naive..."
-            git rebase upstream/naive
-            git push origin naive-uot --force-with-lease
-          else
+
+          if git merge-base --is-ancestor upstream/naive HEAD; then
             echo "Already up-to-date with upstream/naive."
+            exit 0
           fi
 
-      - name: Check if scheduled build can be skipped
-        id: skip_check
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          SHA="$(git rev-parse HEAD)"
-          LATEST_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha' 2>/dev/null || true)"
-          if [[ "${{ github.event_name }}" == "schedule" ]] && [[ -n "$LATEST_SHA" ]] && [[ "$SHA" == "$LATEST_SHA" ]]; then
-            echo "Scheduled run has no new upstream or local commits (${SHA}); skipping rebuild."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+          UPSTREAM_SHA="$(git rev-parse --short upstream/naive)"
+          SYNC_BRANCH="sync/upstream-naive"
+          git checkout -B "${SYNC_BRANCH}"
+
+          if ! git merge --no-edit upstream/naive; then
+            git merge --abort || true
+            echo "::warning::Merge conflict with upstream/naive (${UPSTREAM_SHA}); manual sync required."
+            exit 1
+          fi
+
+          if git diff --name-only origin/naive-uot..HEAD | grep -q '^\.github/workflows/'; then
+            echo "::warning::Upstream sync (${UPSTREAM_SHA}) modifies .github/workflows/; GITHUB_TOKEN cannot push workflow changes. Please merge locally."
+            exit 0
+          fi
+
+          git fetch origin "${SYNC_BRANCH}" 2>/dev/null || true
+          git push origin "${SYNC_BRANCH}" --force-with-lease
+
+          EXISTING_PR="$(gh pr list --head "${SYNC_BRANCH}" --base naive-uot --state open --json number --jq '.[0].number // empty')"
+          if [[ -z "${EXISTING_PR}" ]]; then
+            gh pr create \
+              --base naive-uot \
+              --head "${SYNC_BRANCH}" \
+              --title "chore: sync upstream klzgrad/forwardproxy@naive (${UPSTREAM_SHA})" \
+              --body "Automated upstream sync from \`klzgrad/forwardproxy@naive\` (\`${UPSTREAM_SHA}\`). Review CI checks before merging into \`naive-uot\` to trigger release."
           else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "Updated existing sync PR #${EXISTING_PR} with upstream/naive (${UPSTREAM_SHA})."
+          fi
+
+  build_and_release:
+    name: Test, Build & Publish Linux Binaries
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.sync_upstream != true) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: naive-uot
+          fetch-depth: 0
+
+      - name: Validate workflow inputs
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          INPUT_TAG: ${{ inputs.version_tag }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-uot\.[0-9]+$ ]]; then
+              echo "::error::Invalid version_tag '${INPUT_TAG}': must match ^v[0-9]+\.[0-9]+\.[0-9]+-uot\.[0-9]+$"
+              exit 1
+            fi
           fi
 
       - name: Read CADDY_VERSION
-        if: steps.skip_check.outputs.skip != 'true'
-        run: printf 'CADDY_VERSION=%s\n' "$(<CADDY_VERSION)" >> "$GITHUB_ENV"
+        run: printf 'CADDY_VERSION=%s\n' "$(tr -d '[:space:]' < CADDY_VERSION)" >> "$GITHUB_ENV"
 
-      - name: Checkout & Patch Caddy (sing-quic BBRv1 + read-idle-timeout)
-        if: steps.skip_check.outputs.skip != 'true'
-        uses: actions/checkout@v4
-        with:
-          repository: caddyserver/caddy
-          ref: ${{ env.CADDY_VERSION }}
-          path: .caddy-bbr
-
-      - name: Apply klzgrad Caddy patches
-        if: steps.skip_check.outputs.skip != 'true'
+      - name: Clone & Patch Caddy (sing-quic BBRv1 + read-idle-timeout)
         run: |
-          git -C .caddy-bbr apply \
-            "$GITHUB_WORKSPACE/caddy-sing-quic-bbrv1.patch" \
-            "$GITHUB_WORKSPACE/caddy-read-idle-timeout.patch"
+          CADDY_DIR="${RUNNER_TEMP}/caddy-bbr"
+          git clone --depth 1 -b "${CADDY_VERSION}" https://github.com/caddyserver/caddy.git "${CADDY_DIR}"
+          git -C "${CADDY_DIR}" apply \
+            "${GITHUB_WORKSPACE}/caddy-sing-quic-bbrv1.patch" \
+            "${GITHUB_WORKSPACE}/caddy-read-idle-timeout.patch"
+          printf 'CADDY_DIR=%s\n' "${CADDY_DIR}" >> "$GITHUB_ENV"
 
       - uses: actions/setup-go@v5
-        if: steps.skip_check.outputs.skip != 'true'
         with:
-          go-version-file: .caddy-bbr/go.mod
+          go-version-file: ${{ env.CADDY_DIR }}/go.mod
           check-latest: true
 
-      - name: Run UoT v1/v2 & ACL Unit Tests
-        if: steps.skip_check.outputs.skip != 'true'
+      - name: Run Full Go Vet & Race Unit Tests
         run: |
           WORK_DIR="$(mktemp -d)"
-          (cd "$WORK_DIR" && go work init "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/.caddy-bbr")
-          GOWORK="$WORK_DIR/go.work" go test -v -run TestUoT .
-          rm -rf "$WORK_DIR"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          (cd "$WORK_DIR" && go work init "$GITHUB_WORKSPACE" "$CADDY_DIR")
+          GOWORK="$WORK_DIR/go.work" go vet ./...
+          GOWORK="$WORK_DIR/go.work" go test -v -race ./...
 
-      - name: Install xcaddy & Build Linux Binaries (amd64 / arm64)
-        if: steps.skip_check.outputs.skip != 'true'
+      - name: Install Pinned xcaddy & Build Linux Binaries (amd64 / arm64)
         run: |
-          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          go install "github.com/caddyserver/xcaddy/cmd/xcaddy@${XCADDY_VERSION}"
+          XCADDY_BIN="$(go env GOPATH)/bin/xcaddy"
           mkdir -p dist
           for arch in amd64 arm64; do
             echo "Building caddy-linux-${arch} (${CADDY_VERSION} + naive + UoT v1/v2 + sing-quic BBRv1 + caddy-ratelimit)..."
             GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 \
-              ~/go/bin/xcaddy build "${CADDY_VERSION}" \
+              "${XCADDY_BIN}" build "${CADDY_VERSION}" \
               --output "dist/caddy-linux-${arch}" \
-              --replace "github.com/caddyserver/caddy/v2=${GITHUB_WORKSPACE}/.caddy-bbr" \
+              --replace "github.com/caddyserver/caddy/v2=${CADDY_DIR}" \
               --with "github.com/caddyserver/forwardproxy=${GITHUB_WORKSPACE}" \
               --with "github.com/mholt/caddy-ratelimit"
             (cd dist && sha256sum "caddy-linux-${arch}" > "caddy-linux-${arch}.sha256")
           done
-          ./dist/caddy-linux-amd64 list-modules | grep -qx 'http.handlers.forward_proxy'
-          ./dist/caddy-linux-amd64 list-modules | grep -qx 'http.handlers.rate_limit'
+
+      - name: Smoke Test Compiled Binary & Installer Caddyfile
+        run: |
+          ./dist/caddy-linux-amd64 version
+          ./dist/caddy-linux-amd64 list-modules | grep -Eq '^[[:space:]]*http\.handlers\.forward_proxy([[:space:]]|$)'
+          ./dist/caddy-linux-amd64 list-modules | grep -Eq '^[[:space:]]*http\.handlers\.rate_limit([[:space:]]|$)'
+          bash -euo pipefail -c '
+            NAIVE_UOT_LIB_ONLY=1 source scripts/install-naive-uot.sh
+            tmp_dir="$(mktemp -d)"
+            trap "rm -rf \"$tmp_dir\"" EXIT
+            cfg="${tmp_dir}/Caddyfile"
+            render_caddyfile "proxy.example.com" "admin@example.com" "443" "https://fedoraproject.org" "testuser" "testpass" "0" "0" "1" "1" \
+              | sed "s|/var/log/caddy/error.log|${tmp_dir}/error.log|g" > "$cfg"
+            ./dist/caddy-linux-amd64 validate --config "$cfg" --adapter caddyfile
+          '
 
       - name: Publish Rolling Latest & Versioned Archive Release
-        if: steps.skip_check.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -129,10 +184,19 @@ jobs:
           MINOR_PATCH="${CADDY_VERSION#v2.}"
           PREFIX="v0.${MINOR_PATCH}-uot."
           if [[ -n "$INPUT_TAG" ]]; then
+            if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-uot\.[0-9]+$ ]]; then
+              echo "Invalid INPUT_TAG: ${INPUT_TAG}" >&2
+              exit 1
+            fi
             ARCHIVE_TAG="$INPUT_TAG"
           else
-            LATEST_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/latest" --jq '.object.sha' 2>/dev/null || true)"
-            MAX_N="$(gh release list --limit 100 --json tagName --jq "[.[].tagName | select(startswith(\"${PREFIX}\")) | ltrimstr(\"${PREFIX}\") | tonumber? // empty] | max // 0")"
+            # 使用 commits/latest 解析提交 SHA，兼容轻量标签与附注标签
+            LATEST_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/latest" --jq '.sha' 2>/dev/null || true)"
+            MAX_N="$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/tags?per_page=100" \
+                --jq "[.[].name | select(startswith(\"${PREFIX}\")) | ltrimstr(\"${PREFIX}\") | tonumber? // empty] | max // 0" \
+              | awk 'BEGIN { m = 0 } $1 + 0 > m { m = $1 + 0 } END { print m }'
+            )"
             if [[ "$MAX_N" -eq 0 ]]; then
               ARCHIVE_TAG="${PREFIX}1"
             elif [[ "$SHA" != "$LATEST_SHA" ]]; then
@@ -143,7 +207,7 @@ jobs:
           fi
 
           if [[ -n "$INPUT_TAG" ]] && gh release view "$ARCHIVE_TAG" >/dev/null 2>&1; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${ARCHIVE_TAG}" -f sha="${SHA}" -F force=true >/dev/null || true
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${ARCHIVE_TAG}" -f sha="${SHA}" -F force=true >/dev/null
             gh release upload "$ARCHIVE_TAG" dist/* --clobber
             gh release edit "$ARCHIVE_TAG" --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (${ARCHIVE_TAG})" --notes "$NOTES"
           elif ! gh release view "$ARCHIVE_TAG" >/dev/null 2>&1; then
@@ -157,9 +221,9 @@ jobs:
             echo "Versioned archive ${ARCHIVE_TAG} already exists for current commit; keeping snapshot."
           fi
 
-          # 2. 按架构成对更新滚动 latest Release，缩小二进制与 sha256 覆盖窗口
+          # 2. 更新滚动 latest Release
           if gh release view latest >/dev/null 2>&1; then
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="${SHA}" -F force=true >/dev/null || true
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/latest" -f sha="${SHA}" -F force=true >/dev/null
             for arch in amd64 arm64; do
               gh release upload latest "dist/caddy-linux-${arch}" "dist/caddy-linux-${arch}.sha256" --clobber
             done
@@ -168,6 +232,5 @@ jobs:
             gh release create latest dist/* \
               --target "${SHA}" \
               --latest \
-              --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" \
-              --notes "$NOTES"
+              --title "Caddy ${CADDY_VERSION} NaiveProxy + UoT (Latest)" --notes "$NOTES"
           fi

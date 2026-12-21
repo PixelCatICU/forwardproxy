@@ -1,0 +1,38 @@
+version: "2"
+
+run:
+  timeout: 5m
+  issues-exit-code: 1
+  tests: false
+
+linters:
+  default: standard
+  disable:
+    - errcheck
+  enable:
+    - asciicheck
+    - bidichk
+    - durationcheck
+    - ineffassign
+    - unused
+  settings:
+    staticcheck:
+      checks:
+        - "all"
+        - "-SA1019"
+        - "-ST1000"
+        - "-ST1003"
+        - "-ST1020"
+        - "-ST1021"
+        - "-ST1022"
+        - "-QF1001"
+        - "-QF1003"
+        - "-QF1008"
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - '\.caddy-bbr'

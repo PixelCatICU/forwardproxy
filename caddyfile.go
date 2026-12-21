@@ -2,7 +2,6 @@ package forwardproxy
 
 import (
 	"encoding/base64"
-	"log"
 	"strconv"
 	"strings"
 
@@ -80,7 +79,7 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			for i, p := range args {
 				intPort, err := strconv.Atoi(p)
 				if intPort <= 0 || intPort > 65535 || err != nil {
-					return d.Errf("ports are expected to be space-separated and in 0-65535 range, but got: %s", p)
+					return d.Errf("ports are expected to be space-separated and in 1-65535 range, but got: %s", p)
 				}
 				h.AllowedPorts[i] = intPort
 			}
@@ -112,11 +111,7 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			if len(args) == 1 {
-				lowercaseArg := strings.ToLower(args[0])
-				if lowercaseArg != args[0] {
-					log.Println("[WARNING] Secret domain appears to have uppercase letters in it, which are not visitable")
-				}
-				h.ProbeResistance = &ProbeResistance{Domain: args[0]}
+				h.ProbeResistance = &ProbeResistance{Domain: strings.ToLower(args[0])}
 			} else {
 				h.ProbeResistance = &ProbeResistance{}
 			}
@@ -151,6 +146,27 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.Err("dial_timeout cannot be negative.")
 			}
 			h.DialTimeout = caddy.Duration(timeout)
+
+		case "disable_uot":
+			args := d.RemainingArgs()
+			if len(args) != 0 {
+				return d.ArgErr()
+			}
+			h.DisableUoT = true
+
+		case "uot_idle_timeout":
+			args := d.RemainingArgs()
+			if len(args) != 1 {
+				return d.ArgErr()
+			}
+			timeout, err := caddy.ParseDuration(args[0])
+			if err != nil {
+				return d.ArgErr()
+			}
+			if timeout < 0 {
+				return d.Err("uot_idle_timeout cannot be negative")
+			}
+			h.UoTIdleTimeout = caddy.Duration(timeout)
 
 		case "max_idle_conns":
 			args := d.RemainingArgs()
@@ -200,7 +216,7 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					aclAllow = true
 				case "allow_file":
 					if len(args) != 1 {
-						return d.Err("allowfile accepts a single filename argument")
+						return d.Err("allow_file accepts a single filename argument")
 					}
 					ruleSubjects, err = readLinesFromFile(args[0])
 					if err != nil {
@@ -211,14 +227,14 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					ruleSubjects = args
 				case "deny_file":
 					if len(args) != 1 {
-						return d.Err("denyfile accepts a single filename argument")
+						return d.Err("deny_file accepts a single filename argument")
 					}
 					ruleSubjects, err = readLinesFromFile(args[0])
 					if err != nil {
 						return err
 					}
 				default:
-					return d.Err("expected acl directive: allow/allowfile/deny/denyfile." +
+					return d.Err("expected acl directive: allow/allow_file/deny/deny_file. " +
 						"got: " + aclDirective)
 				}
 				ar := ACLRule{Subjects: ruleSubjects, Allow: aclAllow}

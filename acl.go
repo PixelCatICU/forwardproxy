@@ -6,6 +6,78 @@ import (
 	"strings"
 )
 
+var (
+	defaultDenyCIDRStrings = []string{
+		"0.0.0.0/8",          // RFC 1122 "this network" (routes to loopback on Linux)
+		"10.0.0.0/8",         // RFC 1918 private
+		"100.64.0.0/10",      // RFC 6598 CGNAT / Tailscale / Alibaba Cloud IMDS (100.100.100.200)
+		"127.0.0.0/8",        // RFC 1122 IPv4 loopback
+		"169.254.0.0/16",     // RFC 3927 link-local / cloud IMDS (169.254.169.254)
+		"172.16.0.0/12",      // RFC 1918 private
+		"192.168.0.0/16",     // RFC 1918 private
+		"198.18.0.0/15",      // RFC 2544 benchmarking / FakeIP
+		"224.0.0.0/4",        // RFC 5771 IPv4 multicast
+		"240.0.0.0/4",        // RFC 1112 reserved
+		"255.255.255.255/32", // Limited broadcast
+		"::/128",             // RFC 4291 unspecified (routes to ::1 on Linux)
+		"::1/128",            // RFC 4291 IPv6 loopback
+		"64:ff9b::/96",       // RFC 6052 NAT64 well-known prefix
+		"64:ff9b:1::/48",     // RFC 8215 NAT64 local-use
+		"100::/64",           // RFC 6666 discard-only
+		"fc00::/7",           // RFC 4193 IPv6 ULA (incl. AWS IPv6 IMDS fd00:ec2::254)
+		"fe80::/10",          // RFC 4291 IPv6 link-local
+		"fec0::/10",          // RFC 3879 deprecated site-local
+		"ff00::/8",           // RFC 4291 IPv6 multicast
+	}
+
+	defaultDenyIPNets = mustParseCIDRs(defaultDenyCIDRStrings...)
+)
+
+func mustParseCIDRs(cidrs ...string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		_, ipNet, err := net.ParseCIDR(raw)
+		if err != nil {
+			panic(err)
+		}
+		nets = append(nets, ipNet)
+	}
+	return nets
+}
+
+func canonicalIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4
+	}
+	return ip
+}
+
+func isDefaultDeniedIP(ip net.IP) bool {
+	ip = canonicalIP(ip)
+	if ip == nil {
+		return true
+	}
+	if ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() ||
+		ip.Equal(net.IPv4bcast) {
+		return true
+	}
+	for _, ipNet := range defaultDenyIPNets {
+		if ipNet.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeACLDomain(domain string) string {
+	return strings.Trim(strings.ToLower(domain), ".")
+}
+
 // ACLRule describes an ACL rule.
 type ACLRule struct {
 	Subjects []string `json:"subjects,omitempty"`
@@ -30,7 +102,8 @@ type aclIPRule struct {
 }
 
 func (a *aclIPRule) tryMatch(ip net.IP, domain string) aclDecision {
-	if !a.net.Contains(ip) {
+	ip = canonicalIP(ip)
+	if ip == nil || !a.net.Contains(ip) {
 		return aclDecisionNoMatch
 	}
 	if a.allow {
@@ -46,7 +119,10 @@ type aclDomainRule struct {
 }
 
 func (a *aclDomainRule) tryMatch(ip net.IP, domain string) aclDecision {
-	domain = strings.TrimPrefix(domain, ".")
+	domain = normalizeACLDomain(domain)
+	if domain == "" {
+		return aclDecisionNoMatch
+	}
 
 	if domain == a.domain ||
 		a.subdomainsAllowed && strings.HasSuffix(domain, "."+a.domain) {
@@ -96,7 +172,11 @@ func newACLRule(ruleSubject string, allow bool) (aclRule, error) {
 	if err != nil {
 		return nil, errors.New(ruleSubject + " could not be parsed as either IP, IP network, or domain: " + err.Error())
 	}
-	return &aclDomainRule{domain: ruleSubject, subdomainsAllowed: subdomainsAllowed, allow: allow}, nil
+	return &aclDomainRule{
+		domain:            strings.ToLower(ruleSubject),
+		subdomainsAllowed: subdomainsAllowed,
+		allow:             allow,
+	}, nil
 }
 
 // isValidDomainLite shamelessly rejects non-LDH names. returns nil if domains seems valid

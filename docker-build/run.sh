@@ -1,39 +1,51 @@
 #!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_NAME="${IMAGE_NAME:-caddy-naive-uot}"
 
 print_help() {
-  cat <<EOF
-  All arguments to this script are passed to docker.
-  One can configure docker image by setting variables and mounting folders.
+  cat <<'EOF'
+All arguments to this script are passed directly to `docker run`.
+Configure the Caddy v2 + NaiveProxy + UoT container with env vars or volumes:
 
-  To set address of served website:
-    -e SITE_ADDRESS=(string)
+  Domain & TLS:
+    -e SITE_ADDRESS=proxy.example.com
+    -e TLS_EMAIL=admin@example.com
+    -e PORT=443
 
-  To set up credentials for your forwardproxy:
-    -e PROXY_USERNAME=(string) -e PROXY_PASSWORD=(string)
+  Proxy authentication (required for probe_resistance):
+    -e PROXY_USERNAME=<user> -e PROXY_PASSWORD=<pass>
 
-  To enable probing resistance, and specify (optional) secret link:
-    -e PROBE_RESISTANT=true -e SECRET_LINK=(string)
+  Masquerade reverse proxy target (default: https://fedoraproject.org):
+    -e MASK_SITE=https://fedoraproject.org
 
-  To manually provide Caddyfile(and ignore all of above):
-    -v (path to Caddyfile):/etc/caddy/Caddyfile
+  Probe resistance (enabled by default when PROXY_USERNAME is set):
+    -e PROBE_RESISTANT=true [-e SECRET_LINK=secret.example.com]
 
-  To set served files:
-    -v (path to files):/srv/index
+  Disable HTTP/3 QUIC (release UDP 443):
+    -e NO_H3=true
 
-  To persistently save certificates and avoid LE issuance limit:
-    -v (path to some storage folder):/root/.caddy
+  Provide a custom Caddyfile (overrides env-based generation):
+    -v /path/to/Caddyfile:/etc/caddy/Caddyfile:ro
 
-  One can pass options to caddy using CADDY_OPTS e.g.:
-    -e CADDY_OPTS="-ca https://acme-staging.api.letsencrypt.org/directory"
+  Persist ACME certificates and Caddy config across restarts:
+    -v /path/to/caddy-data:/data -v /path/to/caddy-config:/config
 
-  One can also directly pass here other useful docker commands, e.g.:
-    --restart always
+  Additional Docker options (e.g. restart policy, detached mode):
+    -d --restart unless-stopped
 EOF
 }
 
-if [[ $1 == "help" || $1 == "--help" || $1 == "-h" ]]; then
+case "${1:-}" in
+  help|--help|-h)
     print_help
     exit 0
-fi
+    ;;
+esac
 
-docker run -p 2015:2015 -p 443:443 -p 80:80 "$@" caddy-forwardproxy
+exec docker run \
+  -p 80:80/tcp \
+  -p 443:443/tcp \
+  -p 443:443/udp \
+  "$@" \
+  "${IMAGE_NAME}"

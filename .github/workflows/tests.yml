@@ -1,10 +1,11 @@
-name: "Tests"
+name: Tests
 
 on:
   push:
     branches:
-      - "master"
-      - "main"
+      - naive-uot
+      - main
+      - master
     paths-ignore:
       - "**.md"
   pull_request:
@@ -13,23 +14,120 @@ on:
     paths-ignore:
       - "**.md"
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  Tests:
-    strategy:
-      matrix:
-        go-version:
-          - 1.21.x
-          - 1.22.x
-        platform:
-          - ubuntu-latest
-          - windows-latest
-    runs-on: ${{ matrix.platform }}
+  go-tests:
+    name: Go Vet & Race Tests (Patched Caddy)
+    runs-on: ubuntu-24.04
     steps:
-      - name: Fetch Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
-      - name: Install Go
+
+      - name: Read CADDY_VERSION
+        run: printf 'CADDY_VERSION=%s\n' "$(tr -d '[:space:]' < CADDY_VERSION)" >> "$GITHUB_ENV"
+
+      - name: Clone & patch Caddy (sing-quic BBRv1 + read-idle-timeout)
+        run: |
+          CADDY_DIR="${RUNNER_TEMP}/caddy-bbr"
+          git clone --depth 1 -b "${CADDY_VERSION}" https://github.com/caddyserver/caddy.git "${CADDY_DIR}"
+          git -C "${CADDY_DIR}" apply \
+            "${GITHUB_WORKSPACE}/caddy-sing-quic-bbrv1.patch" \
+            "${GITHUB_WORKSPACE}/caddy-read-idle-timeout.patch"
+          printf 'CADDY_DIR=%s\n' "${CADDY_DIR}" >> "$GITHUB_ENV"
+
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '${{ matrix.go-version }}'
-      - name: Run test
+          go-version-file: ${{ env.CADDY_DIR }}/go.mod
+          check-latest: true
+
+      - name: Configure isolated go.work
+        run: |
+          WORK_DIR="${RUNNER_TEMP}/gowork"
+          mkdir -p "${WORK_DIR}"
+          (cd "${WORK_DIR}" && go work init "${GITHUB_WORKSPACE}" "${CADDY_DIR}")
+          printf 'GOWORK=%s\n' "${WORK_DIR}/go.work" >> "$GITHUB_ENV"
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
         run: go test -v -race ./...
+
+  ops-checks:
+    name: Shell, Docker & YAML Validation
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate shell syntax
+        run: |
+          bash -n scripts/install-naive-uot.sh
+          sh -n docker-build/gen_caddyfile_and_start.sh
+          bash -n docker-build/run.sh
+
+      - name: Validate YAML files
+        run: |
+          ruby -ryaml -e '
+            files = Dir.glob(".github/**/*.{yml,yaml}") + [".golangci.yml"]
+            files.sort.each do |f|
+              YAML.safe_load(File.read(f), aliases: true)
+              puts "YAML OK: #{f}"
+            end
+          '
+
+      - name: Dry-run installer & Docker config helper tests
+        run: |
+          bash -euo pipefail -c '
+            NAIVE_UOT_LIB_ONLY=1 source scripts/install-naive-uot.sh
+
+            # UTF-8 8-bit urlencode test
+            got="$(urlencode "密码")"
+            [[ "$got" == "%E5%AF%86%E7%A0%81" ]] || { echo "urlencode UTF-8 failed: $got" >&2; exit 1; }
+            got_ascii="$(urlencode "a:b@c/d?e=1#f g")"
+            [[ "$got_ascii" == "a%3Ab%40c%2Fd%3Fe%3D1%23f%20g" ]] || { echo "urlencode ASCII failed: $got_ascii" >&2; exit 1; }
+
+            # Port normalization & octal bypass prevention
+            [[ "$(normalize_port 0443)" == "443" ]]
+            [[ "$(normalize_port 080)" == "80" ]]
+            ! normalize_port 099999 >/dev/null 2>&1
+            ! normalize_port 0 >/dev/null 2>&1
+            ! normalize_port 65536 >/dev/null 2>&1
+
+            # Input validation guards
+            ! validate_username "bad:user" >/dev/null 2>&1
+            ! validate_password "p@{\$HOME}1" >/dev/null 2>&1
+            ! normalize_domain "1.2.3.4" >/dev/null 2>&1
+            ! normalize_mask_site "https://example.com/path" >/dev/null 2>&1
+            [[ "$(normalize_domain "Proxy.Example.COM")" == "proxy.example.com" ]]
+
+            # Rendered Caddyfile checks (admin off, decoy guard + ratelimit, no global read_body_idle 24h)
+            cfg="$(render_caddyfile "proxy.example.com" "admin@example.com" "443" "https://fedoraproject.org" "alice" "s3cr\"et\\" "0" "0" "1" "1")"
+            grep -q "admin off" <<<"$cfg"
+            grep -q "@decoy_wrong_host not host proxy.example.com" <<<"$cfg"
+            grep -q "zone decoy_ip_min" <<<"$cfg"
+            ! grep -q "read_body_idle" <<<"$cfg"
+            cfg_no_decoy="$(render_caddyfile "proxy.example.com" "admin@example.com" "443" "https://fedoraproject.org" "alice" "secret" "0" "0" "0" "0")"
+            ! grep -q "@decoy_wrong_host" <<<"$cfg_no_decoy"
+
+            # Rendered JSON must be valid RFC 8259 JSON
+            render_client_json "proxy.example.com" "443" "alice" "p\"a\\ss" | python3 -m json.tool >/dev/null
+
+            # Docker script dry-run generation
+            tmp_dcfg="$(mktemp)"
+            trap "rm -f \"$tmp_dcfg\"" EXIT
+            DOCKER_GEN_DRY_RUN=1 CADDYFILE="$tmp_dcfg" SITE_ADDRESS="proxy.example.com" \
+              TLS_EMAIL="admin@example.com" PROXY_USERNAME="alice" PROXY_PASSWORD="secret" \
+              sh docker-build/gen_caddyfile_and_start.sh
+            grep -q "admin off" "$tmp_dcfg"
+            grep -q "forward_proxy" "$tmp_dcfg"
+            grep -q "basic_auth" "$tmp_dcfg"
+            echo "All shell helper tests PASSED."
+          '

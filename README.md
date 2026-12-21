@@ -7,6 +7,7 @@
 | 模块 | 说明 |
 | :--- | :--- |
 | **NaïveProxy 伪装与防探测** | 同步上游 `klzgrad/forwardproxy@naive`，支持 HTTP/2 与 HTTP/3 CONNECT 隧道、首 8 帧长度填充（Padding）与 `probe_resistance` 反主动探测 |
+| **伪装反代防刷流量保护** | 集成 `caddy-ratelimit` 与原生 Caddy 防护规则（置于 `route` 中 `forward_proxy` 之后，仅针对未认证普通访问、零影响代理隧道）：拦截非法 Host、非 `GET/HEAD` 方法、大文件/常见漏洞扫描路径、主流 AI/SEO 爬虫 UA、`/robots.txt` 禁爬，并开启单 IP（含 IPv6 `/64` 聚合）+ 全局滑动窗口限速与上游超时控制 |
 | **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配配套 OpenWrt [`openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot)、全平台客户端 [`naive-uot-client`](https://github.com/PixelCatICU/naive-uot-client) / ImmortalWrt `sing-box` / Shadowrocket / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1 兜底），并在双栈套接字下自动还原原生 4 字节 IPv4 回包源地址 |
 | **UDP IP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 IP/CIDR `acl` 与 `ports` 规则逐包校验 UoT 目标，默认静默丢弃打向 `127.0.0.0/8`、RFC1918、`169.254.0.0/16`（云元数据）、`100.64.0.0/10`、`fc00::/7`、组播及受限广播的探测包，既防 SSRF 又不断开多路复用隧道（注：域名级 `acl` 仅作用于 TCP，UDP 请使用 IP/CIDR 规则） |
 | **句柄零泄漏与干净日志** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新、实现 `CloseWrite()` 并将关闭管道信号映射为 `io.EOF`，连接结束时立即释放底层 UDP 套接字且不污染 `error.log` |
@@ -42,6 +43,8 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 - `--build`：强制在隔离临时目录拉取 Go、Caddy 补丁与本分支通过 `xcaddy` 本地编译
 - `--export-config`：导出客户端 `naive+https://` 链接、`sing-box` JSON 与可选终端二维码（安装 `qrencode` 后自动渲染）
 - `--update`：预检现有 `Caddyfile` 并升级/回退 `/usr/local/bin/caddy`，重启失败自动回滚旧二进制
+- `--regen-config`：基于已保存配置重新生成 `/etc/caddy/Caddyfile`（一键启用最新伪装反代防刷规则并热重载，校验失败自动回滚）
+- `--no-decoy-guard`：关闭伪装反代防刷规则，仅保留基础 `reverse_proxy`（默认开启防刷保护）
 - `--bbr` / `--logs` / `--uninstall`：开启 BBR 与 UDP 缓冲区优化、查看状态与错误日志、卸载服务
 
 ### 3. 日常升级与版本回退
@@ -49,6 +52,9 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 ```bash
 # 升级到最新滚动构建的 Caddy Naive-UoT 二进制（带配置预检与失败自动回滚）
 curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update
+
+# 为已部署节点一键刷新 /etc/caddy/Caddyfile 以启用伪装反代防刷保护（带校验与失败回滚）
+curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --regen-config
 
 # 回退或固定到指定的历史归档版本（例如 v0.11.7-uot.2）
 curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/scripts/install-naive-uot.sh | sudo bash -s -- --update --version v0.11.7-uot.2
@@ -120,7 +126,8 @@ go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
 CGO_ENABLED=0 xcaddy build "$CADDY_VER" \
   --output ./caddy \
   --replace "github.com/caddyserver/caddy/v2=$PWD/.caddy-bbr" \
-  --with "github.com/caddyserver/forwardproxy=$PWD"
+  --with "github.com/caddyserver/forwardproxy=$PWD" \
+  --with "github.com/mholt/caddy-ratelimit"
 ```
 
 运行 UoT v1/v2、4-in-6 地址还原与 SSRF ACL 单元测试：
@@ -153,16 +160,69 @@ rm -rf "$WORK_DIR"
 
 :443, proxy.example.com {
 	tls "admin@example.com"
-	forward_proxy {
-		basic_auth "YOUR_USER" "YOUR_PASSWORD"
-		hide_ip
-		hide_via
-		probe_resistance
-		# 可选：自定义 IP/CIDR ACL 与允许端口（对 TCP 与 UoT UDP 同时生效）
-		# ports 53 80 443
-	}
-	reverse_proxy "https://fedoraproject.org" {
-		header_up Host {http.reverse_proxy.upstream.host}
+	route {
+		forward_proxy {
+			basic_auth "YOUR_USER" "YOUR_PASSWORD"
+			hide_ip
+			hide_via
+			probe_resistance
+			# 可选：自定义 IP/CIDR ACL 与允许端口（对 TCP 与 UoT UDP 同时生效）
+			# ports 53 80 443
+		}
+
+		# 伪装反代防刷流量保护（位于 forward_proxy 之后，仅作用于未认证普通访问，不影响 NaiveProxy 隧道）
+		@decoy_wrong_host not host proxy.example.com
+		respond @decoy_wrong_host 404
+
+		@decoy_bad_method not method GET HEAD
+		respond @decoy_bad_method 405
+
+		@decoy_blocked_paths {
+			path_regexp (?i)(\.(iso|img|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|rpm|deb|exe|msi|dmg|pkg|apk|bin|mp4|mkv|webm|avi|mov|m4v|flv|mp3|flac|wav|ogg|pdf|doc|docx|xls|xlsx|ppt|pptx|php|asp|aspx|jsp|cgi|sql|bak|swp|old)$|^/(\.env|\.git|\.svn|\.hg|wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|adminer|cgi-bin|actuator|solr|vendor/phpunit)(/|$))
+		}
+		respond @decoy_blocked_paths 404
+
+		@decoy_bad_bots {
+			header_regexp User-Agent (?i)(Bytespider|GPTBot|ClaudeBot|CCBot|AhrefsBot|SemrushBot|MJ12bot|DotBot|DataForSeoBot|PetalBot|BLEXBot|Amazonbot|meta-externalagent|GoogleOther|Baiduspider|Sogou|YandexBot|Scrapy)
+		}
+		respond @decoy_bad_bots 403
+
+		@decoy_robots path /robots.txt
+		header @decoy_robots Content-Type "text/plain; charset=utf-8"
+		respond @decoy_robots 200 {
+			body <<TXT
+				User-agent: *
+				Disallow: /
+				TXT
+		}
+
+		rate_limit {
+			zone decoy_ip_min {
+				key {remote_host}
+				ipv6_prefix 64
+				events 120
+				window 1m
+			}
+			zone decoy_ip_hour {
+				key {remote_host}
+				ipv6_prefix 64
+				events 600
+				window 1h
+			}
+			zone decoy_global_min {
+				key static
+				events 600
+				window 1m
+			}
+		}
+
+		reverse_proxy "https://fedoraproject.org" {
+			header_up Host {http.reverse_proxy.upstream.host}
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 15s
+			}
+		}
 	}
 }
 ```

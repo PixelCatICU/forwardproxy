@@ -102,14 +102,17 @@ jobs:
           go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
           mkdir -p dist
           for arch in amd64 arm64; do
-            echo "Building caddy-linux-${arch} (${CADDY_VERSION} + naive + UoT v1/v2 + sing-quic BBRv1)..."
+            echo "Building caddy-linux-${arch} (${CADDY_VERSION} + naive + UoT v1/v2 + sing-quic BBRv1 + caddy-ratelimit)..."
             GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 \
               ~/go/bin/xcaddy build "${CADDY_VERSION}" \
               --output "dist/caddy-linux-${arch}" \
               --replace "github.com/caddyserver/caddy/v2=${GITHUB_WORKSPACE}/.caddy-bbr" \
-              --with "github.com/caddyserver/forwardproxy=${GITHUB_WORKSPACE}"
+              --with "github.com/caddyserver/forwardproxy=${GITHUB_WORKSPACE}" \
+              --with "github.com/mholt/caddy-ratelimit"
             (cd dist && sha256sum "caddy-linux-${arch}" > "caddy-linux-${arch}.sha256")
           done
+          ./dist/caddy-linux-amd64 list-modules | grep -qx 'http.handlers.forward_proxy'
+          ./dist/caddy-linux-amd64 list-modules | grep -qx 'http.handlers.rate_limit'
 
       - name: Publish Rolling Latest & Versioned Archive Release
         if: steps.skip_check.outputs.skip != 'true'
@@ -120,7 +123,7 @@ jobs:
         run: |
           SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
-          NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 (commit ${SHORT_SHA})"
+          NOTES="Caddy ${CADDY_VERSION} + klzgrad/forwardproxy@naive (sing-quic BBRv1, 24h tunnel idle-timeout) + SagerNet UoT v1/v2 + caddy-ratelimit (commit ${SHORT_SHA})"
 
           # 1. 计算合法 Go Module 归档版本 Tag（如 v0.11.7-uot.1, v0.11.7-uot.2, ...）
           MINOR_PATCH="${CADDY_VERSION#v2.}"

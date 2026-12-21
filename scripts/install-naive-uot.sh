@@ -38,6 +38,8 @@ NAIVE_USER=""
 NAIVE_PASS=""
 NO_H3=0
 HTTP_REDIRECT=0
+DECOY_GUARD=1
+DECOY_GUARD_SET=0
 
 # ------------------------------------------------------------------------------
 # 颜色与输出辅助
@@ -144,6 +146,7 @@ show_help() {
   --menu                打开交互式状态仪表盘与管理菜单 (无参数且有终端时默认进入)
   --install             安装或重装 NaiveProxy + UoT
   --update              仅升级或回退 Caddy 二进制 (校验配置并在失败时自动回滚)
+  --regen-config        基于已保存配置重新生成 /etc/caddy/Caddyfile (含伪装反代防刷规则) 并热重载
   --export-config       导出客户端配置 (naive+https:// 链接、sing-box UoT v2 JSON、可选二维码)
   --bbr                 开启 BBR 与 UDP/QUIC 缓冲区优化
   --logs                查看 Caddy 服务状态与最近日志
@@ -162,6 +165,8 @@ show_help() {
   --no-h3               禁用 HTTP/3 (仅 h1 h2)，释放 UDP 端口供 Hysteria2 等共存
   --http-redirect       额外添加全接口 :80 -> HTTPS 308 跳转 (注意: 裸 IP 访问 :80 会暴露域名，默认关闭)
   --no-http-redirect    关闭全接口 :80 跳转，仅使用 Caddy 原生域名级 HTTPS 自动跳转 (默认)
+  --decoy-guard         启用伪装反代防刷流量保护 (Host/方法/大文件与扫描路径/爬虫/限速，默认开启)
+  --no-decoy-guard      关闭伪装反代防刷保护，仅保留基础 reverse_proxy
 EOF
 }
 
@@ -185,6 +190,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --update)
       ACTION="update"
+      shift
+      ;;
+    --regen-config)
+      ACTION="regen"
       shift
       ;;
     --export-config)
@@ -247,6 +256,16 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-http-redirect)
       HTTP_REDIRECT=0
+      shift
+      ;;
+    --decoy-guard)
+      DECOY_GUARD=1
+      DECOY_GUARD_SET=1
+      shift
+      ;;
+    --no-decoy-guard)
+      DECOY_GUARD=0
+      DECOY_GUARD_SET=1
       shift
       ;;
     -h|--help)
@@ -343,6 +362,19 @@ svc_restart() {
   fi
 }
 
+svc_reload() {
+  if [[ "$INIT_SYS" == "systemd" ]]; then
+    systemctl reload caddy 2>/dev/null || systemctl restart caddy
+  else
+    rc-service caddy reload 2>/dev/null || rc-service caddy restart
+  fi
+}
+
+caddy_has_ratelimit() {
+  local bin="${1:-/usr/local/bin/caddy}"
+  [[ -x "$bin" ]] && "$bin" list-modules 2>/dev/null | grep -qx 'http.handlers.rate_limit'
+}
+
 reload_sshd() {
   if [[ "$INIT_SYS" == "systemd" ]]; then
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
@@ -383,6 +415,7 @@ load_saved_config() {
           NAIVE_PASS)    NAIVE_PASS="$raw_val" ;;
           NO_H3)         NO_H3="$raw_val" ;;
           HTTP_REDIRECT) HTTP_REDIRECT="$raw_val" ;;
+          DECOY_GUARD)   DECOY_GUARD="$raw_val" ;;
         esac
       fi
     done <"$ENV_FILE"
@@ -431,6 +464,7 @@ save_config() {
     printf 'NAIVE_PASS=%s\n' "$(caddy_quote "$NAIVE_PASS")"
     printf 'NO_H3=%s\n' "$(caddy_quote "$NO_H3")"
     printf 'HTTP_REDIRECT=%s\n' "$(caddy_quote "$HTTP_REDIRECT")"
+    printf 'DECOY_GUARD=%s\n' "$(caddy_quote "$DECOY_GUARD")"
   } >"$ENV_FILE"
   chown root:root "$ENV_FILE"
   chmod 0600 "$ENV_FILE"
@@ -623,7 +657,8 @@ build_from_source_to() {
     CGO_ENABLED=0 "$GOPATH/bin/xcaddy" build "$caddy_ver" \
       --output "$out_bin" \
       --replace "github.com/caddyserver/caddy/v2=${build_root}/.caddy-bbr" \
-      --with "github.com/caddyserver/forwardproxy=${build_root}/forwardproxy"
+      --with "github.com/caddyserver/forwardproxy=${build_root}/forwardproxy" \
+      --with "github.com/mholt/caddy-ratelimit"
   )
   chmod 0755 "$out_bin"
   rm -rf "$build_root"
@@ -739,6 +774,136 @@ EOF
   fi
 }
 
+write_caddyfile() {
+  local target_file="$1"
+  local caddy_bin="${2:-/usr/local/bin/caddy}"
+  local proto_line="" redirect_block="" redirect_target="https://${DOMAIN}"
+  local site_addrs q_email q_user q_pass q_mask
+  local decoy_block="" ratelimit_block=""
+
+  if [[ "$NO_H3" -eq 1 ]]; then
+    proto_line=$'\t\tprotocols h1 h2\n'
+  fi
+  if [[ "$PORT" == "443" ]]; then
+    site_addrs=":443, ${DOMAIN}"
+  else
+    site_addrs=":${PORT}, ${DOMAIN}:${PORT}"
+    redirect_target="https://${DOMAIN}:${PORT}"
+  fi
+  if [[ "$HTTP_REDIRECT" -eq 1 ]]; then
+    redirect_block=$(cat <<EOF
+
+:80 {
+	redir ${redirect_target}{uri} permanent
+}
+EOF
+)
+  fi
+
+  q_email="$(caddy_quote "$EMAIL")"
+  q_user="$(caddy_quote "$NAIVE_USER")"
+  q_pass="$(caddy_quote "$NAIVE_PASS")"
+  q_mask="$(caddy_quote "$MASK_SITE")"
+
+  if [[ "$DECOY_GUARD" -eq 1 ]]; then
+    if caddy_has_ratelimit "$caddy_bin"; then
+      ratelimit_block=$(cat <<'RLEOF'
+
+		rate_limit {
+			zone decoy_ip_min {
+				key {remote_host}
+				ipv6_prefix 64
+				events 120
+				window 1m
+			}
+			zone decoy_ip_hour {
+				key {remote_host}
+				ipv6_prefix 64
+				events 600
+				window 1h
+			}
+			zone decoy_global_min {
+				key static
+				events 600
+				window 1m
+			}
+		}
+RLEOF
+)
+    else
+      warn "提示: 当前 Caddy 二进制未包含 caddy-ratelimit 模块，将启用基础伪装防刷规则并跳过 rate_limit (升级至最新 Release 后执行 --regen-config 即可开启限速)。"
+    fi
+
+    decoy_block=$(cat <<EOF
+
+		# 伪装反代防刷流量保护 (位于 forward_proxy 之后，仅作用于未认证普通访问，不影响 NaiveProxy 隧道)
+		@decoy_wrong_host not host ${DOMAIN}
+		respond @decoy_wrong_host 404
+
+		@decoy_bad_method not method GET HEAD
+		respond @decoy_bad_method 405
+
+		@decoy_blocked_paths {
+			path_regexp (?i)(\.(iso|img|zip|rar|7z|tar|gz|tgz|bz2|xz|zst|rpm|deb|exe|msi|dmg|pkg|apk|bin|mp4|mkv|webm|avi|mov|m4v|flv|mp3|flac|wav|ogg|pdf|doc|docx|xls|xlsx|ppt|pptx|php|asp|aspx|jsp|cgi|sql|bak|swp|old)$|^/(\.env|\.git|\.svn|\.hg|wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php|phpmyadmin|pma|adminer|cgi-bin|actuator|solr|vendor/phpunit)(/|$))
+		}
+		respond @decoy_blocked_paths 404
+
+		@decoy_bad_bots {
+			header_regexp User-Agent (?i)(Bytespider|GPTBot|ClaudeBot|CCBot|AhrefsBot|SemrushBot|MJ12bot|DotBot|DataForSeoBot|PetalBot|BLEXBot|Amazonbot|meta-externalagent|GoogleOther|Baiduspider|Sogou|YandexBot|Scrapy)
+		}
+		respond @decoy_bad_bots 403
+
+		@decoy_robots path /robots.txt
+		header @decoy_robots Content-Type "text/plain; charset=utf-8"
+		respond @decoy_robots 200 {
+			body <<TXT
+				User-agent: *
+				Disallow: /
+				TXT
+		}${ratelimit_block}
+EOF
+)
+  fi
+
+  cat >"$target_file" <<EOF
+{
+	order forward_proxy before reverse_proxy
+	servers {
+${proto_line}		timeouts {
+			read_body_idle 24h
+		}
+	}
+	log {
+		output file /var/log/caddy/error.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
+		level ERROR
+	}
+}
+
+${site_addrs} {
+	tls ${q_email}
+	route {
+		forward_proxy {
+			basic_auth ${q_user} ${q_pass}
+			hide_ip
+			hide_via
+			probe_resistance
+		}${decoy_block}
+
+		reverse_proxy ${q_mask} {
+			header_up Host {http.reverse_proxy.upstream.host}
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 15s
+			}
+		}
+	}
+}${redirect_block}
+EOF
+}
+
 # ------------------------------------------------------------------------------
 # 核心动作实现
 # ------------------------------------------------------------------------------
@@ -812,62 +977,7 @@ do_install() {
   install -d -o caddy -g caddy -m 0750 /var/log/caddy
   chown -R caddy:caddy /var/lib/caddy /var/log/caddy
 
-  local proto_line="" redirect_block="" redirect_target="https://${DOMAIN}"
-  local site_addrs q_email q_user q_pass q_mask
-  if [[ "$NO_H3" -eq 1 ]]; then
-    proto_line=$'\t\tprotocols h1 h2\n'
-  fi
-  if [[ "$PORT" == "443" ]]; then
-    site_addrs=":443, ${DOMAIN}"
-  else
-    site_addrs=":${PORT}, ${DOMAIN}:${PORT}"
-    redirect_target="https://${DOMAIN}:${PORT}"
-  fi
-  if [[ "$HTTP_REDIRECT" -eq 1 ]]; then
-    redirect_block=$(cat <<EOF
-
-:80 {
-	redir ${redirect_target}{uri} permanent
-}
-EOF
-)
-  fi
-
-  q_email="$(caddy_quote "$EMAIL")"
-  q_user="$(caddy_quote "$NAIVE_USER")"
-  q_pass="$(caddy_quote "$NAIVE_PASS")"
-  q_mask="$(caddy_quote "$MASK_SITE")"
-
-  cat >"$CADDYFILE" <<EOF
-{
-	order forward_proxy before reverse_proxy
-	servers {
-${proto_line}		timeouts {
-			read_body_idle 24h
-		}
-	}
-	log {
-		output file /var/log/caddy/error.log {
-			roll_size 10MiB
-			roll_keep 3
-		}
-		level ERROR
-	}
-}
-
-${site_addrs} {
-	tls ${q_email}
-	forward_proxy {
-		basic_auth ${q_user} ${q_pass}
-		hide_ip
-		hide_via
-		probe_resistance
-	}
-	reverse_proxy ${q_mask} {
-		header_up Host {http.reverse_proxy.upstream.host}
-	}
-}${redirect_block}
-EOF
+  write_caddyfile "$CADDYFILE" /usr/local/bin/caddy
   chown root:caddy "$CADDYFILE"
   chmod 0640 "$CADDYFILE"
   /usr/local/bin/caddy validate --config "$CADDYFILE" --adapter caddyfile >/dev/null
@@ -1010,6 +1120,68 @@ do_update() {
   rm -f "$backup_bin"
   success ">>> Caddy Naive-UoT 二进制 (${RELEASE_TAG}) 已更新并重启完成！当前版本:"
   /usr/local/bin/caddy version
+  if [[ -f "$CADDYFILE" ]] && ! grep -q 'decoy_ip_min' "$CADDYFILE" 2>/dev/null; then
+    warn "提示: 检测到现有 ${CADDYFILE} 尚未启用伪装反代防刷保护，如需一键开启请运行 --regen-config。"
+  fi
+}
+
+do_regen_config() {
+  if [[ ! -x /usr/local/bin/caddy ]]; then
+    error "未找到 /usr/local/bin/caddy，请先执行安装。"
+    return 1
+  fi
+  local cli_decoy_guard="$DECOY_GUARD"
+  local cli_decoy_guard_set="$DECOY_GUARD_SET"
+  local cli_mask="$MASK_SITE"
+  if ! load_saved_config || [[ -z "$DOMAIN" ]] || [[ -z "$NAIVE_USER" ]] || [[ -z "$NAIVE_PASS" ]]; then
+    error "未能读取已保存配置 (${ENV_FILE} / ${CADDYFILE})，请先完成安装或重新安装。"
+    return 1
+  fi
+  [[ -z "$EMAIL" ]] && EMAIL="admin@${DOMAIN}"
+  [[ -n "$cli_mask" ]] && MASK_SITE="$cli_mask"
+  [[ -z "$MASK_SITE" ]] && MASK_SITE="https://www.lovense.com"
+  if [[ ! "$MASK_SITE" =~ ^https?:// ]]; then
+    MASK_SITE="https://${MASK_SITE}"
+  fi
+  if [[ "$cli_decoy_guard_set" -eq 1 ]]; then
+    DECOY_GUARD="$cli_decoy_guard"
+  fi
+
+  validate_domain "$DOMAIN"
+  validate_port "$PORT"
+  reject_control_chars "邮箱" "$EMAIL"
+  reject_control_chars "伪装站点" "$MASK_SITE"
+  reject_control_chars "用户名" "$NAIVE_USER"
+  reject_control_chars "密码" "$NAIVE_PASS"
+
+  local staged_cfg backup_cfg="${CADDYFILE}.bak"
+  staged_cfg="$(mktemp /var/tmp/Caddyfile.staged.XXXXXX)"
+  write_caddyfile "$staged_cfg" /usr/local/bin/caddy
+  if ! /usr/local/bin/caddy validate --config "$staged_cfg" --adapter caddyfile >/dev/null; then
+    rm -f "$staged_cfg"
+    error "新生成的 Caddyfile 未通过校验，已中止替换以保护线上服务！"
+    return 1
+  fi
+
+  [[ -f "$CADDYFILE" ]] && cp -af "$CADDYFILE" "$backup_cfg"
+  install -o root -g caddy -m 0640 "$staged_cfg" "$CADDYFILE"
+  rm -f "$staged_cfg"
+  chown -R caddy:caddy /var/lib/caddy /var/log/caddy
+  save_config
+
+  if ! svc_reload; then
+    warn "Caddy 重载失败，正在自动回滚旧版 ${CADDYFILE}..."
+    if [[ -f "$backup_cfg" ]]; then
+      mv -f "$backup_cfg" "$CADDYFILE"
+      chown root:caddy "$CADDYFILE"
+      chmod 0640 "$CADDYFILE"
+      svc_reload || true
+    fi
+    error "配置重载失败并已回滚。"
+    return 1
+  fi
+  rm -f "$backup_cfg"
+  success ">>> 已重新生成 ${CADDYFILE} (伪装防刷保护: $([[ "$DECOY_GUARD" -eq 1 ]] && echo "开启" || echo "关闭")) 并完成热重载！"
 }
 
 do_logs() {
@@ -1158,6 +1330,9 @@ case "$ACTION" in
     ;;
   update)
     do_update
+    ;;
+  regen)
+    do_regen_config
     ;;
   export)
     export_client_config

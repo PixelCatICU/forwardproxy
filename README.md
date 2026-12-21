@@ -7,7 +7,7 @@
 | 模块 | 说明 |
 | :--- | :--- |
 | **NaïveProxy 伪装与防探测** | 同步上游 `klzgrad/forwardproxy@naive`，支持 HTTP/2 与 HTTP/3 CONNECT 隧道、首 8 帧长度填充（Padding）与 `probe_resistance` 反主动探测 |
-| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配 ImmortalWrt `sing-box` / Shadowrocket / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1 兜底），并在双栈套接字下自动还原原生 4 字节 IPv4 回包源地址 |
+| **UoT v2 + v1 双版本兼容** | 同时识别 `sp.v2.udp-over-tcp.arpa`（UoT v2，适配配套 OpenWrt [`openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot) / ImmortalWrt `sing-box` / Shadowrocket / Mihomo / NekoBox / Exclave）与 `sp.udp-over-tcp.arpa`（UoT v1 兜底），并在双栈套接字下自动还原原生 4 字节 IPv4 回包源地址 |
 | **UDP IP ACL / 防 SSRF 联动** | 复用 `forward_proxy` 原生 IP/CIDR `acl` 与 `ports` 规则逐包校验 UoT 目标，默认静默丢弃打向 `127.0.0.0/8`、RFC1918、`169.254.0.0/16`（云元数据）、`100.64.0.0/10`、`fc00::/7`、组播及受限广播的探测包，既防 SSRF 又不断开多路复用隧道（注：域名级 `acl` 仅作用于 TCP，UDP 请使用 IP/CIDR 规则） |
 | **句柄零泄漏与干净日志** | 为 UoT `PacketConn` 维护 2 分钟空闲超时刷新、实现 `CloseWrite()` 并将关闭管道信号映射为 `io.EOF`，连接结束时立即释放底层 UDP 套接字且不污染 `error.log` |
 | **上游双补丁开箱即用** | 构建流程自动为指定 `CADDY_VERSION` 打入 `caddy-sing-quic-bbrv1.patch`（QUIC BBRv1）与 `caddy-read-idle-timeout.patch`（长连接读空闲覆盖） |
@@ -56,7 +56,14 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 
 ## 客户端接入配置
 
-### 1. ImmortalWrt / `sing-box` (1.12+，推荐 UoT v2)
+### 1. OpenWrt / ImmortalWrt 配套纯 Rust LuCI 插件（[`PixelCatICU/openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot)，推荐）
+**零 `sing-box` 依赖**：直接调用官方 `klzgrad/naiveproxy` + 自研纯 Rust 轻量路由核心（~900 KB），原生支持本分支 UoT v2/v1、整体总开关、TUN/TProxy 双模式、大陆 IP 内核级线速绕过、6 大分流模式（绕过大陆 / 全局上网 / 仅代理外网 / 仅绕过大陆 IP / 自定义 / 仅本地代理）、黑白名单自动更新与 `naive` 内核自动追新：
+
+1. 前往 [`PixelCatICU/openwrt-naive-uot/releases`](https://github.com/PixelCatICU/openwrt-naive-uot/releases) 下载对应架构的 `naive-router_*.ipk` 与 `luci-app-naive-uot_*_all.ipk` 安装；
+2. 打开 LuCI → **服务 → NaiveProxy UoT** → **自动更新** 一键安装 `naive` 内核与黑白名单；
+3. 在 **节点管理** 页点击 **一键导入**，直接粘贴本脚本 `--export-config` 导出的 `naive+https://...` 链接或 JSON 即可启用。
+
+### 2. ImmortalWrt / `sing-box` (1.12+，推荐 UoT v2)
 需使用带 `with_naive_outbound` 构建标签的 `sing-box` 核心。跨境晚高峰若运营商对 UDP 443 限速或丢包，建议保持 `"quic": false` 走 TCP HTTP/2 承载 UoT：
 
 ```json
@@ -79,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/PixelCatICU/forwardproxy/naive-uot/
 }
 ```
 
-### 2. iOS Shadowrocket（推荐 UoT v2，兼容 v1）
+### 3. iOS Shadowrocket（推荐 UoT v2，兼容 v1）
 导入脚本导出的 `naive+https://` 链接或扫描终端二维码：
 
 ```text
@@ -88,7 +95,7 @@ naive+https://YOUR_USER:YOUR_PASSWORD@proxy.example.com:443?padding=1#Naive-UoT
 
 进入节点编辑页 -> **UDP Over TCP**，选择 **`2`（`sp.v2.udp-over-tcp.arpa`）** 即可（选 `1` `sp.udp-over-tcp.arpa` 亦完全兼容）。
 
-### 3. NekoBox / Exclave
+### 4. NekoBox / Exclave
 直接导入上述 `naive+https://...?padding=1` 链接即可使用。
 
 ## 手动从源码编译
@@ -162,8 +169,9 @@ rm -rf "$WORK_DIR"
 - `scripts/install-naive-uot.sh`：带状态仪表盘与交互菜单的一键部署、隔离源码编译兜底、最小权限 `systemd` / `OpenRC`（Alpine）双 init 支持、预检自动回滚升级（`--update`）与诊断脚本
 - `.github/workflows/release-uot.yml`：带 `concurrency` 锁的每周上游追新构建，发布滚动 `latest` 与自动递增的 `v0.x.y-uot.N` 历史归档双架构二进制
 
-## Upstream & License
+## Upstream & Related
 
+- 配套 OpenWrt 纯 Rust LuCI 客户端：[`PixelCatICU/openwrt-naive-uot`](https://github.com/PixelCatICU/openwrt-naive-uot)
 - Upstream NaïveProxy fork: [`klzgrad/forwardproxy@naive`](https://github.com/klzgrad/forwardproxy/tree/naive) & [`klzgrad/naiveproxy`](https://github.com/klzgrad/naiveproxy)
 - Upstream Caddy plugin: [`caddyserver/forwardproxy`](https://github.com/caddyserver/forwardproxy)
 - UoT wire protocol package: [`sagernet/sing/common/uot`](https://github.com/SagerNet/sing/tree/main/common/uot)
